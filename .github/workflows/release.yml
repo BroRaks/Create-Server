@@ -23,14 +23,34 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
 
-      - name: Build exe
+      # 기본 배포본: onedir (CreateServer.exe + _internal 폴더).
+      # onefile은 실행마다 임시 폴더(_MEI)에 풀리는데 자가 업데이트
+      # 직후 추출이 경합해 "Failed to load Python DLL" 오류가 났다.
+      # zip 루트에 exe와 _internal이 바로 오도록 내용물만 압축한다.
+      - name: Build onedir and zip
+        shell: pwsh
+        run: |
+          pyinstaller --onedir --windowed --name CreateServer main.py
+          Compress-Archive -Path dist/CreateServer/* -DestinationPath dist/CreateServer.zip
+
+      # 전환용 onefile exe: 구버전(<=1.0.3)의 자가 업데이트는
+      # CreateServer.exe 자산만 찾으므로, v1.0.4 릴리스에 한해 함께
+      # 올린다. 구버전은 이 exe로 1.0.4까지 올라온 뒤, 업데이트
+      # 버튼을 한 번 더 눌러 zip(onedir)으로 전환한다.
+      # TODO: v1.0.5부터는 이 단계와 exe 자산을 제거하고 zip만 올린다.
+      # (1.0.3 이하에서 바로 건너뛰는 사용자는 zip 수동 설치 안내를 받음)
+      - name: Build transition onefile exe
         run: >
           pyinstaller --onefile --windowed
           --name CreateServer
+          --distpath dist-onefile
+          --workpath build-onefile
           main.py
 
       - name: Upload to release
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/CreateServer.exe
+          files: |
+            dist/CreateServer.zip
+            dist-onefile/CreateServer.exe
           generate_release_notes: true
