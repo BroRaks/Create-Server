@@ -1,0 +1,1531 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Raks Create Server — 서버 런처/모니터
+
+Minecraft 1.21.1 / NeoForge 모드팩 서버를 관리하는 GUI 프로그램.
+- 서버 시작/중지/재시작, 콘솔, 플레이어/TPS/RAM 모니터링
+- 월드 백업(수동/자동), 크래시 자동 재시작, 정기 재시작
+- BroRaks/Create 모드팩(pack.zip) 동기화
+- BroRaks/Create-Server 릴리스 기반 자가 업데이트
+
+실행: python main.py   (배포본은 PyInstaller로 빌드된 CreateServer.exe)
+"""
+
+import fnmatch
+import json
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+import urllib.error
+import zipfile
+from datetime import datetime, timedelta
+
+APP_NAME = "Raks Create Server"
+APP_VERSION = "1.0.0"
+UPDATE_REPO = "BroRaks/Create-Server"   # 자가 업데이트 확인 레포
+PACK_REPO = "BroRaks/Create"            # 모드팩(pack.zip) 레포
+EXE_ASSET_NAME = "CreateServer.exe"     # 릴리스 자산 이름 (워크플로와 일치)
+
+try:
+    import psutil
+except Exception:
+    psutil = None
+
+
+# ----------------------------------------------------------------------
+# 경로 / 설정
+# ----------------------------------------------------------------------
+def app_dir():
+    """exe(또는 main.py)가 있는 폴더. config.json은 여기에 저장한다."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+CONFIG_PATH = os.path.join(app_dir(), "config.json")
+
+# 클라이언트 전용 모드 제외 기본 패턴 (파일명 fnmatch, 소문자 비교)
+# JEI는 서버에 있어도 무해하고 레시피 동기화에 쓰이므로 제외하지 않는다.
+DEFAULT_EXCLUDE_PATTERNS = [
+    "*fancymenu*", "*konkrete*", "*melody*",
+    "*sodium*", "*iris*", "*entityculling*",
+    "*xaero*", "*journeymap*",
+    "*shoulder-surfing*", "*shouldersurfing*",
+    "*oculus*", "*embeddium*", "*rubidium*",
+    "*betterf3*", "*controlling*", "*searchables*",
+    "*mouse-tweaks*", "*mousetweaks*",
+    "*inventoryprofiles*", "*inventory-profiles*",
+    "*appleskin*", "*jade*", "*wthit*", "*theoneprobe*",
+    "*modmenu*", "*catalogue*", "*configured*",
+    "*reeses-sodium-options*", "*sodium-extra*",
+    "*createbetterfps*", "*create-better-fps*",
+    "*iris-flywheel-compat*", "*flywheel*compat*",
+    "*immediatelyfast*", "*ferritecore*client*",
+    "*dynamic-fps*", "*dynamicfps*",
+    "*fancymenu*", "*drippy*loading*",
+]
+
+DEFAULT_CONFIG = {
+    "server_dir": "",
+    "java_path": "java",
+    "launch_mode": "auto",          # auto | win_args | jar | bat | custom
+    "jar_file": "",                 # launch_mode=jar 일 때 (서버 폴더 기준 상대경로 가능)
+    "custom_command": "",           # launch_mode=custom 일 때 전체 명령
+    "ram_min_gb": 2,
+    "ram_max_gb": 8,
+    "extra_jvm_args": "-XX:+UseG1GC -XX:+ParallelRefProcEnabled -XX:MaxGCPauseMillis=200",
+    "auto_restart_crash": True,
+    "auto_restart_delay_sec": 10,
+    "scheduled_restart_time": "",   # "04:00" 형식, 비우면 끔
+    "backup_dir": "",               # 비우면 서버폴더/backups
+    "world_dirs": "world",          # 쉼표 구분
+    "backup_keep": 10,
+    "auto_backup_hours": 0,         # 0이면 끔
+    "tps_poll_sec": 30,             # 0이면 끔
+    "sync_exclude_patterns": [],  # 수동 제외 패턴 (사용자 지정)
+    "force_include_patterns": [],  # 강제 포함 패턴
+    "sync_backup_old_mods": True,   # 동기화 전 기존 mods 백업
+    "last_pack_version": "",
+}
+
+
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            cfg.update(data)
+    except FileNotFoundError:
+        pass
+    except Exception:
+        pass
+    return cfg
+
+
+def save_config(cfg):
+    tmp = CONFIG_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, CONFIG_PATH)
+
+
+# ----------------------------------------------------------------------
+# 로그 파싱 (테스트 대상 핵심 로직)
+# ----------------------------------------------------------------------
+RE_JOIN = re.compile(r"\[Server thread/INFO\]: (\w{1,16}) joined the game")
+RE_LEAVE = re.compile(r"\[Server thread/INFO\]: (\w{1,16}) left the game")
+RE_LIST = re.compile(
+    r"There are (\d+) of a max of (\d+) players online:?\s*(.*)$")
+RE_TPS = re.compile(r"Mean TPS:\s*([0-9]+(?:\.[0-9]+)?)")
+RE_TICK_MS = re.compile(r"Mean tick time:\s*([0-9]+(?:\.[0-9]+)?)\s*ms")
+RE_DONE = re.compile(r'Done \([0-9.]+s\)! For help, type "help"')
+RE_CHAT = re.compile(r"\[Server thread/INFO\]: <[^>]+> ")
+RE_WARN = re.compile(r"/WARN\]")
+RE_ERROR = re.compile(r"/(ERROR|FATAL)\]")
+
+
+def classify_line(line):
+    """콘솔 색상 구분용 분류: error|warn|chat|info|plain"""
+    if RE_ERROR.search(line):
+        return "error"
+    if RE_WARN.search(line):
+        return "warn"
+    if RE_CHAT.search(line):
+        return "chat"
+    if "[Server thread/INFO]" in line or "/INFO]" in line:
+        return "info"
+    return "plain"
+
+
+def parse_join(line):
+    m = RE_JOIN.search(line)
+    return m.group(1) if m else None
+
+
+def parse_leave(line):
+    m = RE_LEAVE.search(line)
+    return m.group(1) if m else None
+
+
+def parse_list(line):
+    """list 명령 응답 -> (현재, 최대, [이름...]) 또는 None"""
+    m = RE_LIST.search(line)
+    if not m:
+        return None
+    names = [n.strip() for n in m.group(3).split(",") if n.strip()]
+    return int(m.group(1)), int(m.group(2)), names
+
+
+def parse_tps(line):
+    """forge tps 응답 한 줄 -> (tps, tick_ms) 중 찾은 값, 없으면 None"""
+    tps = RE_TPS.search(line)
+    ms = RE_TICK_MS.search(line)
+    if not tps and not ms:
+        return None
+    return (float(tps.group(1)) if tps else None,
+            float(ms.group(1)) if ms else None)
+
+
+def is_tps_line(line):
+    return ("Mean TPS" in line or "Mean tick time" in line
+            or line.rstrip().endswith("TPS from last 1m, 5m, 15m:"))
+
+
+def is_excluded(filename, patterns):
+    name = filename.lower()
+    return any(fnmatch.fnmatch(name, p.lower()) for p in patterns if p.strip())
+
+
+def backup_filename(now=None):
+    now = now or datetime.now()
+    return now.strftime("world-backup-%Y%m%d-%H%M%S.zip")
+
+
+def parse_version(tag):
+    """'v1.2.3' -> (1,2,3). 비교 불가하면 None"""
+    m = re.match(r"v?(\d+)\.(\d+)\.(\d+)", (tag or "").strip())
+    if not m:
+        return None
+    return tuple(int(x) for x in m.groups())
+
+
+def is_newer(latest_tag, current=APP_VERSION):
+    a, b = parse_version(latest_tag), parse_version(current)
+    if a is None or b is None:
+        return False
+    return a > b
+
+
+def human_bytes(n):
+    if n is None:
+        return "-"
+    units = ["B", "KB", "MB", "GB", "TB"]
+    v = float(n)
+    for u in units:
+        if v < 1024 or u == units[-1]:
+            return f"{v:.1f} {u}" if u != "B" else f"{int(v)} B"
+        v /= 1024
+    return f"{v:.1f} TB"
+
+
+def fmt_uptime(sec):
+    sec = int(sec)
+    h, r = divmod(sec, 3600)
+    m, s = divmod(r, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}"
+
+
+# ----------------------------------------------------------------------
+# GitHub 릴리스 조회/다운로드
+# ----------------------------------------------------------------------
+def github_latest_release(repo, timeout=15):
+    url = f"https://api.github.com/repos/{repo}/releases/latest"
+    req = urllib.request.Request(url, headers={
+        "Accept": "application/vnd.github+json",
+        "User-Agent": f"{APP_NAME}/{APP_VERSION}",
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def find_asset(release, name):
+    for a in release.get("assets", []):
+        if a.get("name") == name:
+            return a
+    return None
+
+
+def download_file(url, dest, progress_cb=None, timeout=60):
+    req = urllib.request.Request(url, headers={
+        "User-Agent": f"{APP_NAME}/{APP_VERSION}"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        total = int(resp.headers.get("Content-Length") or 0)
+        done = 0
+        with open(dest, "wb") as f:
+            while True:
+                chunk = resp.read(1024 * 256)
+                if not chunk:
+                    break
+                f.write(chunk)
+                done += len(chunk)
+                if progress_cb:
+                    progress_cb(done, total)
+    return dest
+
+
+# ----------------------------------------------------------------------
+# 모드 jar 메타데이터 판정 (서버에서 못 쓰는 모드 자동 비활성화)
+# ----------------------------------------------------------------------
+# 확실한 클라이언트 전용 modId만 넣는다. 서버에서도 동작하는 모드
+# (modernfix, ferritecore, appleskin, jade 등)는 넣지 않는다.
+KNOWN_CLIENT_MODIDS = {
+    "fancymenu", "konkrete", "melody",
+    "sodium", "iris", "oculus", "embeddium", "rubidium",
+    "entityculling", "immediatelyfast", "createbetterfps",
+    "xaerominimap", "xaeroworldmap", "journeymap",
+    "betterf3", "controlling", "searchables",
+    "mousetweaks", "inventoryprofilesnext",
+    "shoulder_surfing_reloaded", "shouldersurfing",
+    "dynamic_fps", "dynamicfps",
+    "reeses_sodium_options", "sodium_extra", "sodiumoptionsapi",
+    "modmenu", "catalogue", "configured",
+    "drippyloadingscreen", "fancymenu_animation",
+    "irisflw", "iris-flywheel-compat",
+    "entity_texture_features", "entity_model_features",
+    "not_enough_animations", "freshanimations",
+    "ambientsounds", "presencefootsteps",
+    "chat_heads", "chatheads", "betterthirdperson",
+    "firstperson", "first-person-model",
+    "freecam", "zoomify", "ok_zoomer",
+    "itemphysic", "item_physics",
+}
+
+
+def _parse_mods_toml(text):
+    """neoforge.mods.toml/mods.toml에서 modId, displayTest, 의존성 side 추출."""
+    info = {"mod_ids": [], "display_test": None, "dep_sides": []}
+    try:
+        import tomllib
+        data = tomllib.loads(text)
+        for mod in data.get("mods", []) or []:
+            if isinstance(mod, dict):
+                if mod.get("modId"):
+                    info["mod_ids"].append(str(mod["modId"]).lower())
+                if mod.get("displayTest"):
+                    info["display_test"] = str(mod["displayTest"])
+        deps = data.get("dependencies", {}) or {}
+        if isinstance(deps, dict):
+            for entries in deps.values():
+                if isinstance(entries, list):
+                    for e in entries:
+                        if isinstance(e, dict) and e.get("side"):
+                            info["dep_sides"].append(str(e["side"]).upper())
+        return info
+    except Exception:
+        pass
+    # tomllib 실패 시 정규식 폴백
+    info["mod_ids"] = [m.lower() for m in
+                       re.findall(r'^\s*modId\s*=\s*"([^"]+)"', text, re.M)]
+    m = re.search(r'displayTest\s*=\s*"([^"]+)"', text)
+    if m:
+        info["display_test"] = m.group(1)
+    info["dep_sides"] = [s.upper() for s in
+                         re.findall(r'^\s*side\s*=\s*"([^"]+)"', text, re.M)]
+    return info
+
+
+def inspect_jar(path):
+    """jar 메타데이터 읽기. 실패해도 예외 없이 빈 정보 반환."""
+    info = {"mod_ids": [], "display_test": None, "dep_sides": [],
+            "fabric_env": None, "fabric_id": None, "source": None}
+    try:
+        with zipfile.ZipFile(path) as z:
+            names = set(z.namelist())
+            for cand in ("META-INF/neoforge.mods.toml", "META-INF/mods.toml"):
+                if cand in names:
+                    text = z.read(cand).decode("utf-8", "replace")
+                    parsed = _parse_mods_toml(text)
+                    info.update(parsed)
+                    info["source"] = cand
+                    break
+            if "fabric.mod.json" in names:
+                try:
+                    raw = z.read("fabric.mod.json").decode("utf-8", "replace")
+                    # Fabric json은 주석/후행 쉼표가 있을 수 있어 느슨하게 파싱
+                    try:
+                        fj = json.loads(raw)
+                    except Exception:
+                        fj = {}
+                        m = re.search(r'"environment"\s*:\s*"([^"]+)"', raw)
+                        if m:
+                            fj["environment"] = m.group(1)
+                        m = re.search(r'"id"\s*:\s*"([^"]+)"', raw)
+                        if m:
+                            fj["id"] = m.group(1)
+                    info["fabric_env"] = fj.get("environment")
+                    if fj.get("id"):
+                        info["fabric_id"] = str(fj["id"]).lower()
+                        if info["fabric_id"] not in info["mod_ids"]:
+                            info["mod_ids"].append(info["fabric_id"])
+                    if not info["source"]:
+                        info["source"] = "fabric.mod.json"
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return info
+
+
+def decide_mod(filename, info, manual_exclude, force_include,
+               hint_patterns=None):
+    """
+    반환: (action, reason)
+      action = 'disable' | 'keep' | 'ambiguous'
+    - 강제 포함 패턴에 걸리면 무조건 keep
+    - 수동 제외 패턴 / 알려진 클라이언트 modId / Fabric environment=client
+      이면 disable (이유 명시)
+    - 힌트 패턴(기본 목록)에만 걸리면 ambiguous (비활성화하지 않음)
+    """
+    hint_patterns = hint_patterns if hint_patterns is not None \
+        else DEFAULT_EXCLUDE_PATTERNS
+    if is_excluded(filename, force_include or []):
+        return "keep", "강제 포함 목록"
+    if is_excluded(filename, manual_exclude or []):
+        return "disable", "수동 제외 목록"
+    for mid in info.get("mod_ids", []):
+        if mid in KNOWN_CLIENT_MODIDS:
+            return "disable", f"클라이언트 전용 모드 (modId={mid})"
+    if (info.get("fabric_env") or "").lower() == "client":
+        return "disable", "Fabric environment=client"
+    sides = info.get("dep_sides") or []
+    if sides and all(s == "CLIENT" for s in sides):
+        return "ambiguous", "의존성 side가 전부 CLIENT (애매)"
+    if is_excluded(filename, hint_patterns):
+        return "ambiguous", "파일명이 클라이언트 모드 패턴과 유사 (애매)"
+    return "keep", ""
+
+
+# ----------------------------------------------------------------------
+# 서버 실행 명령 구성
+# ----------------------------------------------------------------------
+def find_win_args(server_dir):
+    """NeoForge 서버의 win_args.txt 경로 탐색."""
+    base = os.path.join(server_dir, "libraries", "net", "neoforged",
+                        "neoforge")
+    if os.path.isdir(base):
+        for ver in sorted(os.listdir(base), reverse=True):
+            cand = os.path.join(base, ver, "win_args.txt")
+            if os.path.isfile(cand):
+                return cand
+    return None
+
+
+def build_launch_command(cfg):
+    """(명령 리스트 또는 문자열, 설명) 반환. 실패 시 ValueError."""
+    server_dir = cfg.get("server_dir", "").strip()
+    if not server_dir or not os.path.isdir(server_dir):
+        raise ValueError("서버 폴더가 올바르지 않습니다. 설정에서 지정하세요.")
+    mode = cfg.get("launch_mode", "auto")
+    java = cfg.get("java_path", "java").strip() or "java"
+    ram = [f"-Xms{int(cfg.get('ram_min_gb', 2))}G",
+           f"-Xmx{int(cfg.get('ram_max_gb', 8))}G"]
+    extra = (cfg.get("extra_jvm_args") or "").split()
+
+    def win_args_cmd():
+        wa = find_win_args(server_dir)
+        if not wa:
+            return None
+        rel = os.path.relpath(wa, server_dir)
+        cmd = [java] + ram + extra
+        user_args = os.path.join(server_dir, "user_jvm_args.txt")
+        if os.path.isfile(user_args):
+            cmd.append("@user_jvm_args.txt")
+        cmd += [f"@{rel}", "nogui"]
+        return cmd
+
+    def jar_cmd():
+        jar = (cfg.get("jar_file") or "").strip()
+        if not jar:
+            # 서버 폴더에서 그럴듯한 jar 자동 탐색
+            cands = [f for f in os.listdir(server_dir)
+                     if f.lower().endswith(".jar")
+                     and "installer" not in f.lower()]
+            if len(cands) == 1:
+                jar = cands[0]
+            else:
+                return None
+        return [java] + ram + extra + ["-jar", jar, "nogui"]
+
+    if mode == "custom":
+        cmd = (cfg.get("custom_command") or "").strip()
+        if not cmd:
+            raise ValueError("사용자 지정 실행 명령이 비어 있습니다.")
+        return cmd, "사용자 지정 명령"
+    if mode == "bat":
+        bat = os.path.join(server_dir, "run.bat")
+        if not os.path.isfile(bat):
+            raise ValueError("서버 폴더에 run.bat이 없습니다.")
+        return ["cmd", "/c", "run.bat"], "run.bat"
+    if mode == "win_args":
+        cmd = win_args_cmd()
+        if not cmd:
+            raise ValueError("NeoForge win_args.txt를 찾지 못했습니다.")
+        return cmd, "NeoForge win_args.txt"
+    if mode == "jar":
+        cmd = jar_cmd()
+        if not cmd:
+            raise ValueError("실행할 jar를 찾지 못했습니다. 설정에서 지정하세요.")
+        return cmd, "jar 직접 실행"
+    # auto: win_args > jar > run.bat
+    cmd = win_args_cmd()
+    if cmd:
+        return cmd, "NeoForge win_args.txt (자동)"
+    cmd = jar_cmd()
+    if cmd:
+        return cmd, "jar 직접 실행 (자동)"
+    if os.path.isfile(os.path.join(server_dir, "run.bat")):
+        return ["cmd", "/c", "run.bat"], "run.bat (자동)"
+    raise ValueError("서버 실행 방법을 찾지 못했습니다. "
+                     "서버 폴더와 실행 방식을 확인하세요.")
+
+
+# ----------------------------------------------------------------------
+# 백업
+# ----------------------------------------------------------------------
+def prune_backups(backup_dir, keep):
+    if keep is None or keep <= 0 or not os.path.isdir(backup_dir):
+        return []
+    files = sorted(
+        (os.path.join(backup_dir, f) for f in os.listdir(backup_dir)
+         if f.startswith("world-backup-") and f.endswith(".zip")),
+        key=lambda p: os.path.getmtime(p))
+    removed = []
+    while len(files) > keep:
+        old = files.pop(0)
+        try:
+            os.remove(old)
+            removed.append(old)
+        except OSError:
+            pass
+    return removed
+
+
+def make_backup(server_dir, world_dirs, backup_dir, progress_cb=None):
+    os.makedirs(backup_dir, exist_ok=True)
+    dest = os.path.join(backup_dir, backup_filename())
+    targets = []
+    for wd in world_dirs:
+        wd = wd.strip()
+        if not wd:
+            continue
+        full = wd if os.path.isabs(wd) else os.path.join(server_dir, wd)
+        if os.path.isdir(full):
+            targets.append((wd, full))
+    if not targets:
+        raise ValueError("백업할 월드 폴더를 찾지 못했습니다.")
+    total_files = sum(len(files) for _, full in targets
+                      for _, _, files in os.walk(full))
+    done = 0
+    with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED,
+                         compresslevel=6) as z:
+        for wd, full in targets:
+            for root, _dirs, files in os.walk(full):
+                for fn in files:
+                    fp = os.path.join(root, fn)
+                    arc = os.path.join(wd, os.path.relpath(fp, full))
+                    try:
+                        z.write(fp, arc)
+                    except OSError:
+                        pass  # 잠긴 파일은 건너뜀
+                    done += 1
+                    if progress_cb and total_files:
+                        progress_cb(done, total_files)
+    return dest
+
+
+# ----------------------------------------------------------------------
+# 모드팩 동기화 (BroRaks/Create pack.zip)
+# ----------------------------------------------------------------------
+SYNC_DIRS = ["mods", "config", "kubejs", "defaultconfigs"]
+
+
+def fetch_pack_info():
+    """최신 릴리스에서 버전/manifest/pack.zip 정보 조회."""
+    rel = github_latest_release(PACK_REPO)
+    tag = rel.get("tag_name", "")
+    manifest_asset = find_asset(rel, "manifest.json")
+    pack_asset = find_asset(rel, "pack.zip")
+    manifest = None
+    if manifest_asset:
+        try:
+            req = urllib.request.Request(
+                manifest_asset["browser_download_url"],
+                headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                manifest = json.loads(resp.read().decode("utf-8"))
+        except Exception:
+            manifest = None
+    return {"tag": tag, "release": rel, "manifest": manifest,
+            "pack_asset": pack_asset}
+
+
+def sync_pack(cfg, log_cb, progress_cb=None):
+    """
+    pack.zip을 받아 서버 폴더에 동기화.
+    반환: 결과 dict {version, disabled:[(파일,이유)], ambiguous:[...], copied:int}
+    """
+    server_dir = cfg.get("server_dir", "").strip()
+    if not server_dir or not os.path.isdir(server_dir):
+        raise ValueError("서버 폴더가 올바르지 않습니다.")
+    info = fetch_pack_info()
+    if not info["pack_asset"]:
+        raise ValueError("최신 릴리스에 pack.zip이 없습니다.")
+    version = (info["manifest"] or {}).get("version") or info["tag"]
+    log_cb(f"[동기화] 모드팩 버전 {version} 다운로드 중...")
+    tmp_zip = os.path.join(app_dir(), "_pack_download.zip")
+    download_file(info["pack_asset"]["browser_download_url"], tmp_zip,
+                  progress_cb=lambda d, t: progress_cb and progress_cb(
+                      d, t, "다운로드"))
+    result = {"version": version, "disabled": [], "ambiguous": [],
+              "copied": 0, "skipped_dirs": []}
+    manual_exclude = cfg.get("sync_exclude_patterns") or []
+    force_include = cfg.get("force_include_patterns") or []
+    try:
+        with zipfile.ZipFile(tmp_zip) as z:
+            names = z.namelist()
+            # pack.zip 내부 구조: mods/..., config/... (pack/ 접두사가 있으면 제거)
+            prefix = ""
+            if names and all(n.startswith("pack/") for n in names
+                             if not n.endswith("/")):
+                prefix = "pack/"
+            present_dirs = {n[len(prefix):].split("/")[0] for n in names
+                            if n.startswith(prefix) and "/" in n[len(prefix):]}
+            for d in SYNC_DIRS:
+                if d not in present_dirs:
+                    result["skipped_dirs"].append(d)
+            # mods 교체 전 백업
+            mods_dir = os.path.join(server_dir, "mods")
+            if "mods" in present_dirs and os.path.isdir(mods_dir) \
+                    and os.listdir(mods_dir):
+                if cfg.get("sync_backup_old_mods", True):
+                    bak = os.path.join(
+                        server_dir,
+                        "_mods_backup_" + datetime.now().strftime("%Y%m%d-%H%M%S"))
+                    shutil.move(mods_dir, bak)
+                    log_cb(f"[동기화] 기존 mods를 {os.path.basename(bak)}"
+                           " 로 백업했습니다.")
+                else:
+                    shutil.rmtree(mods_dir)
+            total = len([n for n in names if not n.endswith("/")])
+            done = 0
+            for name in names:
+                if name.endswith("/"):
+                    continue
+                rel = name[len(prefix):] if prefix else name
+                top = rel.split("/")[0]
+                if top not in SYNC_DIRS:
+                    continue
+                dest = os.path.join(server_dir, rel)
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                data = z.read(name)
+                if top == "mods" and rel.lower().endswith(".jar"):
+                    # 임시로 써서 메타데이터 판정
+                    with open(dest, "wb") as f:
+                        f.write(data)
+                    jar_info = inspect_jar(dest)
+                    action, reason = decide_mod(
+                        os.path.basename(rel), jar_info,
+                        manual_exclude, force_include)
+                    if action == "disable":
+                        disabled = dest + ".disabled"
+                        if os.path.exists(disabled):
+                            os.remove(disabled)
+                        os.rename(dest, disabled)
+                        result["disabled"].append(
+                            (os.path.basename(rel), reason))
+                        log_cb(f"[동기화] 비활성화: {os.path.basename(rel)}"
+                               f" — {reason}")
+                    elif action == "ambiguous":
+                        result["ambiguous"].append(
+                            (os.path.basename(rel), reason))
+                        log_cb(f"[동기화] 애매(그대로 둠): "
+                               f"{os.path.basename(rel)} — {reason}")
+                    result["copied"] += 1
+                else:
+                    with open(dest, "wb") as f:
+                        f.write(data)
+                    result["copied"] += 1
+                done += 1
+                if progress_cb and total:
+                    progress_cb(done, total, "동기화")
+    finally:
+        try:
+            os.remove(tmp_zip)
+        except OSError:
+            pass
+    log_cb(f"[동기화] 완료: 파일 {result['copied']}개, "
+           f"비활성화 {len(result['disabled'])}개, "
+           f"애매 {len(result['ambiguous'])}개")
+    return result
+
+
+# ----------------------------------------------------------------------
+# 자가 업데이트 (BroRaks/Create-Server 릴리스)
+# ----------------------------------------------------------------------
+def check_self_update():
+    """(최신태그, 자산, 새버전여부) 반환."""
+    rel = github_latest_release(UPDATE_REPO)
+    tag = rel.get("tag_name", "")
+    asset = find_asset(rel, EXE_ASSET_NAME)
+    return tag, asset, is_newer(tag)
+
+
+def perform_self_update(asset, progress_cb=None):
+    """
+    새 exe를 임시 폴더에 받고, 종료 후 교체+재실행하는 배치 스크립트를
+    실행한 뒤 True 반환 (호출자가 앱을 종료해야 한다).
+    개발 모드(python 실행)에서는 RuntimeError.
+    """
+    if not getattr(sys, "frozen", False):
+        raise RuntimeError("개발 모드(python main.py)에서는 자가 업데이트를 "
+                           "할 수 없습니다. 릴리스 exe에서 실행하세요.")
+    if not asset:
+        raise ValueError(f"릴리스에 {EXE_ASSET_NAME} 자산이 없습니다.")
+    import tempfile
+    tmp_dir = tempfile.mkdtemp(prefix="createserver-update-")
+    new_exe = os.path.join(tmp_dir, EXE_ASSET_NAME)
+    download_file(asset["browser_download_url"], new_exe,
+                  progress_cb=lambda d, t: progress_cb and progress_cb(d, t))
+    current_exe = os.path.abspath(sys.executable)
+    bat = os.path.join(tmp_dir, "update.bat")
+    # 실행 중인 exe는 덮어쓸 수 없으므로, 앱 종료를 기다렸다가 교체 후 재실행
+    script = (
+        "@echo off\r\n"
+        "setlocal\r\n"
+        f'set "NEW={new_exe}"\r\n'
+        f'set "CUR={current_exe}"\r\n'
+        ":wait\r\n"
+        "timeout /t 1 /nobreak >nul\r\n"
+        'copy /y "%NEW%" "%CUR%" >nul 2>&1\r\n'
+        "if errorlevel 1 goto wait\r\n"
+        'start "" "%CUR%"\r\n'
+        'del "%NEW%"\r\n'
+        '(goto) 2>nul & del "%~f0"\r\n'
+    )
+    with open(bat, "w", encoding="ascii", errors="replace") as f:
+        f.write(script)
+    subprocess.Popen(["cmd", "/c", bat],
+                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return True
+
+
+# ----------------------------------------------------------------------
+# GUI
+# ----------------------------------------------------------------------
+def run_gui():
+    import tkinter as tk
+    from tkinter import ttk, filedialog, messagebox, scrolledtext
+
+    BG = "#1b1e24"
+    PANEL = "#23272f"
+    FG = "#e6e9ee"
+    DIM = "#9aa3af"
+    ACCENT = "#4cc38a"
+    WARN = "#e5c07b"
+    ERR = "#e06c75"
+    CHAT = "#61afef"
+
+    class App:
+        def __init__(self, root):
+            self.root = root
+            self.cfg = load_config()
+            self.proc = None
+            self.state = "stopped"      # stopped|starting|running|stopping
+            self.started_at = None
+            self.players = set()
+            self.max_players = None
+            self.tps = None
+            self.tick_ms = None
+            self.log_queue = queue.Queue()
+            self.cmd_history = []
+            self.cmd_hist_idx = None
+            self.suppress_tps_until = 0
+            self.pending_restart_at = None
+            self.restart_reason = ""
+            self.last_backup_at = time.time()
+            self.last_tps_poll = 0
+            self.last_sched_warn_date = None
+            self.busy = False           # 백업/동기화/업데이트 작업 중
+            self._build_ui()
+            self.root.after(100, self._poll_queue)
+            self.root.after(1000, self._tick)
+            self.log(f"{APP_NAME} v{APP_VERSION} 준비 완료. "
+                     "설정 탭에서 서버 폴더를 지정하고 [서버 시작]을 누르세요.",
+                     "info")
+            if not getattr(sys, "frozen", False):
+                self.log("개발 모드: 자가 업데이트는 릴리스 exe에서만 동작합니다.",
+                         "warn")
+
+        # ---------- UI 구성 ----------
+        def _build_ui(self):
+            root = self.root
+            root.title(f"{APP_NAME} v{APP_VERSION}")
+            root.geometry("980x680")
+            root.minsize(760, 520)
+            root.configure(bg=BG)
+            style = ttk.Style(root)
+            try:
+                style.theme_use("clam")
+            except Exception:
+                pass
+            style.configure(".", background=BG, foreground=FG,
+                            fieldbackground=PANEL, bordercolor="#343a44",
+                            font=("Malgun Gothic", 10))
+            style.configure("TFrame", background=BG)
+            style.configure("TLabel", background=BG, foreground=FG)
+            style.configure("Dim.TLabel", foreground=DIM)
+            style.configure("TButton", background=PANEL, foreground=FG,
+                            padding=(10, 5))
+            style.map("TButton", background=[("active", "#2e343f"),
+                                             ("disabled", "#1f232a")])
+            style.configure("Accent.TButton", background="#245c40",
+                            foreground="#eafff3")
+            style.configure("Danger.TButton", background="#5c2b2b",
+                            foreground="#ffecec")
+            style.configure("TNotebook", background=BG, borderwidth=0)
+            style.configure("TNotebook.Tab", background=PANEL,
+                            foreground=DIM, padding=(14, 6))
+            style.map("TNotebook.Tab",
+                      background=[("selected", "#2e343f")],
+                      foreground=[("selected", FG)])
+            style.configure("TEntry", fieldbackground=PANEL, foreground=FG,
+                            insertcolor=FG)
+            style.configure("TCheckbutton", background=BG, foreground=FG)
+            style.configure("Horizontal.TProgressbar", background=ACCENT,
+                            troughcolor=PANEL)
+
+            # 헤더
+            head = ttk.Frame(root, padding=(10, 8))
+            head.pack(fill="x")
+            self.status_var = tk.StringVar(value="● 꺼짐")
+            self.status_label = ttk.Label(head, textvariable=self.status_var,
+                                          font=("Malgun Gothic", 12, "bold"))
+            self.status_label.pack(side="left")
+            self.info_var = tk.StringVar(value="업타임 - · 플레이어 0 · TPS -")
+            ttk.Label(head, textvariable=self.info_var,
+                      style="Dim.TLabel").pack(side="left", padx=12)
+            ttk.Label(head, text=f"v{APP_VERSION}",
+                      style="Dim.TLabel").pack(side="right")
+            self.update_btn = ttk.Button(head, text="업데이트 확인",
+                                         command=self.on_check_update)
+            self.update_btn.pack(side="right", padx=6)
+
+            btns = ttk.Frame(root, padding=(10, 0, 10, 6))
+            btns.pack(fill="x")
+            self.start_btn = ttk.Button(btns, text="▶ 서버 시작",
+                                        style="Accent.TButton",
+                                        command=self.on_start)
+            self.start_btn.pack(side="left", padx=(0, 6))
+            self.stop_btn = ttk.Button(btns, text="■ 중지",
+                                       command=self.on_stop,
+                                       state="disabled")
+            self.stop_btn.pack(side="left", padx=6)
+            self.restart_btn = ttk.Button(btns, text="↻ 재시작",
+                                          command=self.on_restart,
+                                          state="disabled")
+            self.restart_btn.pack(side="left", padx=6)
+            self.kill_btn = ttk.Button(btns, text="강제 종료",
+                                       style="Danger.TButton",
+                                       command=self.on_kill,
+                                       state="disabled")
+            self.kill_btn.pack(side="left", padx=6)
+            self.sync_btn = ttk.Button(btns, text="모드팩 동기화",
+                                       command=self.on_sync)
+            self.sync_btn.pack(side="right", padx=6)
+            self.backup_btn = ttk.Button(btns, text="지금 백업",
+                                         command=self.on_backup)
+            self.backup_btn.pack(side="right", padx=6)
+
+            self.progress = ttk.Progressbar(root, mode="determinate")
+            self.progress.pack(fill="x", padx=10)
+            self.progress.pack_forget()
+
+            nb = ttk.Notebook(root)
+            nb.pack(fill="both", expand=True, padx=10, pady=(4, 10))
+            self._build_console_tab(nb)
+            self._build_monitor_tab(nb)
+            self._build_backup_tab(nb)
+            self._build_settings_tab(nb)
+
+        def _build_console_tab(self, nb):
+            import tkinter as tk
+            from tkinter import ttk, scrolledtext
+            tab = ttk.Frame(nb, padding=8)
+            nb.add(tab, text="콘솔")
+            self.console = scrolledtext.ScrolledText(
+                tab, bg="#14171c", fg=FG, insertbackground=FG,
+                font=("Consolas", 10), wrap="word", state="disabled")
+            self.console.pack(fill="both", expand=True)
+            for tag, color in (("error", ERR), ("warn", WARN),
+                               ("chat", CHAT), ("info", "#c9d1d9"),
+                               ("plain", DIM), ("system", ACCENT)):
+                self.console.tag_configure(tag, foreground=color)
+            row = ttk.Frame(tab)
+            row.pack(fill="x", pady=(6, 0))
+            self.cmd_var = tk.StringVar()
+            self.cmd_entry = ttk.Entry(row, textvariable=self.cmd_var)
+            self.cmd_entry.pack(side="left", fill="x", expand=True)
+            self.cmd_entry.bind("<Return>", lambda e: self.on_send_command())
+            self.cmd_entry.bind("<Up>", lambda e: self._hist_move(-1))
+            self.cmd_entry.bind("<Down>", lambda e: self._hist_move(1))
+            ttk.Button(row, text="전송",
+                       command=self.on_send_command).pack(side="left", padx=6)
+            self.autoscroll = tk.BooleanVar(value=True)
+            ttk.Checkbutton(row, text="자동 스크롤",
+                            variable=self.autoscroll).pack(side="left")
+            quick = ttk.Frame(tab)
+            quick.pack(fill="x", pady=(6, 0))
+            ttk.Label(quick, text="빠른 명령:", style="Dim.TLabel").pack(
+                side="left")
+            for label, cmd in (("list", "list"), ("tps", "forge tps"),
+                               ("save-all", "save-all"),
+                               ("say 공지", "say "),
+                               ("날씨 맑음", "weather clear"),
+                               ("낮으로", "time set day")):
+                ttk.Button(quick, text=label,
+                           command=lambda c=cmd: self._quick(c)).pack(
+                               side="left", padx=3)
+
+        def _build_monitor_tab(self, nb):
+            import tkinter as tk
+            from tkinter import ttk
+            tab = ttk.Frame(nb, padding=8)
+            nb.add(tab, text="플레이어 · 모니터링")
+            left = ttk.Frame(tab)
+            left.pack(side="left", fill="both", expand=True)
+            ttk.Label(left, text="접속 중 플레이어",
+                      font=("Malgun Gothic", 11, "bold")).pack(anchor="w")
+            self.player_list = tk.Listbox(
+                left, bg="#14171c", fg=FG, font=("Malgun Gothic", 11),
+                borderwidth=0, highlightthickness=0)
+            self.player_list.pack(fill="both", expand=True, pady=6)
+            ttk.Button(left, text="목록 새로고침 (list)",
+                       command=lambda: self.send_command("list")).pack(
+                           anchor="w")
+            right = ttk.Frame(tab, padding=(16, 0, 0, 0))
+            right.pack(side="left", fill="y")
+            ttk.Label(right, text="서버 상태",
+                      font=("Malgun Gothic", 11, "bold")).pack(anchor="w")
+            self.monitor_var = tk.StringVar(value="-")
+            ttk.Label(right, textvariable=self.monitor_var,
+                      justify="left").pack(anchor="w", pady=6)
+
+        def _build_backup_tab(self, nb):
+            import tkinter as tk
+            from tkinter import ttk
+            tab = ttk.Frame(nb, padding=8)
+            nb.add(tab, text="백업")
+            ttk.Label(tab, text="월드 백업 목록",
+                      font=("Malgun Gothic", 11, "bold")).pack(anchor="w")
+            self.backup_list = tk.Listbox(
+                tab, bg="#14171c", fg=FG, font=("Consolas", 10),
+                borderwidth=0, highlightthickness=0)
+            self.backup_list.pack(fill="both", expand=True, pady=6)
+            row = ttk.Frame(tab)
+            row.pack(fill="x")
+            ttk.Button(row, text="지금 백업",
+                       command=self.on_backup).pack(side="left", padx=(0, 6))
+            ttk.Button(row, text="목록 새로고침",
+                       command=self.refresh_backup_list).pack(side="left",
+                                                               padx=6)
+            ttk.Button(row, text="백업 폴더 열기",
+                       command=self.open_backup_dir).pack(side="left", padx=6)
+            self.refresh_backup_list()
+
+        def _build_settings_tab(self, nb):
+            import tkinter as tk
+            from tkinter import ttk, filedialog, scrolledtext
+            tab = ttk.Frame(nb, padding=10)
+            nb.add(tab, text="설정")
+            self.vars = {}
+            rows = [
+                ("server_dir", "서버 폴더", "dir"),
+                ("java_path", "Java 경로", "file"),
+                ("launch_mode", "실행 방식 (auto/win_args/jar/bat/custom)",
+                 "entry"),
+                ("jar_file", "jar 파일 (jar 방식일 때)", "entry"),
+                ("custom_command", "사용자 지정 명령", "entry"),
+                ("ram_min_gb", "최소 RAM (GB)", "entry"),
+                ("ram_max_gb", "최대 RAM (GB)", "entry"),
+                ("extra_jvm_args", "추가 JVM 인자", "entry"),
+                ("auto_restart_delay_sec", "크래시 재시작 대기 (초)", "entry"),
+                ("scheduled_restart_time", "정기 재시작 시각 (HH:MM, 비우면 끔)",
+                 "entry"),
+                ("backup_dir", "백업 폴더 (비우면 서버폴더/backups)", "dir"),
+                ("world_dirs", "백업할 월드 폴더 (쉼표 구분)", "entry"),
+                ("backup_keep", "백업 보관 개수", "entry"),
+                ("auto_backup_hours", "자동 백업 간격 (시간, 0=끔)", "entry"),
+                ("tps_poll_sec", "TPS 조회 간격 (초, 0=끔)", "entry"),
+            ]
+            for i, (key, label, kind) in enumerate(rows):
+                ttk.Label(tab, text=label).grid(row=i, column=0, sticky="w",
+                                                pady=2)
+                var = tk.StringVar(value=str(self.cfg.get(key, "")))
+                self.vars[key] = var
+                ttk.Entry(tab, textvariable=var, width=52).grid(
+                    row=i, column=1, sticky="ew", pady=2, padx=6)
+                if kind in ("dir", "file"):
+                    ttk.Button(
+                        tab, text="찾기",
+                        command=lambda k=key, kd=kind: self._browse(k, kd)
+                    ).grid(row=i, column=2)
+            tab.columnconfigure(1, weight=1)
+            r = len(rows)
+            self.var_auto_restart = tk.BooleanVar(
+                value=bool(self.cfg.get("auto_restart_crash", True)))
+            ttk.Checkbutton(tab, text="크래시 시 자동 재시작",
+                            variable=self.var_auto_restart).grid(
+                                row=r, column=1, sticky="w", pady=2)
+            self.var_sync_backup = tk.BooleanVar(
+                value=bool(self.cfg.get("sync_backup_old_mods", True)))
+            ttk.Checkbutton(tab, text="모드팩 동기화 전 기존 mods 백업",
+                            variable=self.var_sync_backup).grid(
+                                row=r + 1, column=1, sticky="w", pady=2)
+            ttk.Label(tab, text="수동 제외 패턴 (한 줄에 하나, 예: *sodium*)"
+                      ).grid(row=r + 2, column=0, sticky="nw", pady=4)
+            self.exclude_text = scrolledtext.ScrolledText(
+                tab, height=4, bg=PANEL, fg=FG, insertbackground=FG,
+                font=("Consolas", 10))
+            self.exclude_text.grid(row=r + 2, column=1, sticky="ew", pady=4,
+                                   padx=6)
+            self.exclude_text.insert(
+                "1.0", "\n".join(self.cfg.get("sync_exclude_patterns") or []))
+            ttk.Label(tab, text="강제 포함 패턴 (제외보다 우선)").grid(
+                row=r + 3, column=0, sticky="nw", pady=4)
+            self.include_text = scrolledtext.ScrolledText(
+                tab, height=3, bg=PANEL, fg=FG, insertbackground=FG,
+                font=("Consolas", 10))
+            self.include_text.grid(row=r + 3, column=1, sticky="ew", pady=4,
+                                   padx=6)
+            self.include_text.insert(
+                "1.0", "\n".join(self.cfg.get("force_include_patterns") or []))
+            ttk.Button(tab, text="설정 저장", style="Accent.TButton",
+                       command=self.on_save_settings).grid(
+                           row=r + 4, column=1, sticky="w", pady=8)
+
+        def _browse(self, key, kind):
+            from tkinter import filedialog
+            if kind == "dir":
+                path = filedialog.askdirectory()
+            else:
+                path = filedialog.askopenfilename()
+            if path:
+                self.vars[key].set(path)
+
+        # ---------- 설정 ----------
+        def collect_settings(self):
+            cfg = dict(self.cfg)
+            for key, var in self.vars.items():
+                val = var.get().strip()
+                if key in ("ram_min_gb", "ram_max_gb",
+                           "auto_restart_delay_sec", "backup_keep",
+                           "tps_poll_sec"):
+                    try:
+                        val = int(float(val))
+                    except ValueError:
+                        val = DEFAULT_CONFIG[key]
+                elif key == "auto_backup_hours":
+                    try:
+                        val = float(val)
+                    except ValueError:
+                        val = 0
+                cfg[key] = val
+            cfg["auto_restart_crash"] = bool(self.var_auto_restart.get())
+            cfg["sync_backup_old_mods"] = bool(self.var_sync_backup.get())
+            cfg["sync_exclude_patterns"] = [
+                ln.strip() for ln in
+                self.exclude_text.get("1.0", "end").splitlines() if ln.strip()]
+            cfg["force_include_patterns"] = [
+                ln.strip() for ln in
+                self.include_text.get("1.0", "end").splitlines() if ln.strip()]
+            self.cfg = cfg
+            return cfg
+
+        def on_save_settings(self):
+            save_config(self.collect_settings())
+            self.log("[설정] 저장했습니다.", "system")
+            self.refresh_backup_list()
+
+        # ---------- 로그/콘솔 ----------
+        def log(self, text, tag="plain"):
+            self.log_queue.put((text, tag))
+
+        def _append_console(self, text, tag):
+            self.console.configure(state="normal")
+            self.console.insert("end", text + "\n", tag)
+            # 콘솔이 무한히 커지지 않게 앞부분 정리
+            lines = int(self.console.index("end-1c").split(".")[0])
+            if lines > 5000:
+                self.console.delete("1.0", f"{lines - 4000}.0")
+            self.console.configure(state="disabled")
+            if self.autoscroll.get():
+                self.console.see("end")
+
+        def _poll_queue(self):
+            try:
+                while True:
+                    text, tag = self.log_queue.get_nowait()
+                    self._append_console(text, tag)
+            except queue.Empty:
+                pass
+            self.root.after(100, self._poll_queue)
+
+        def _quick(self, cmd):
+            if cmd.endswith(" "):
+                self.cmd_var.set(cmd)
+                self.cmd_entry.focus_set()
+            else:
+                self.send_command(cmd)
+
+        def _hist_move(self, delta):
+            if not self.cmd_history:
+                return "break"
+            if self.cmd_hist_idx is None:
+                self.cmd_hist_idx = len(self.cmd_history)
+            self.cmd_hist_idx = max(
+                0, min(len(self.cmd_history), self.cmd_hist_idx + delta))
+            if self.cmd_hist_idx < len(self.cmd_history):
+                self.cmd_var.set(self.cmd_history[self.cmd_hist_idx])
+            else:
+                self.cmd_var.set("")
+            return "break"
+
+        def on_send_command(self):
+            cmd = self.cmd_var.get().strip()
+            if not cmd:
+                return
+            self.cmd_history.append(cmd)
+            self.cmd_hist_idx = None
+            self.cmd_var.set("")
+            self.send_command(cmd)
+
+        def send_command(self, cmd):
+            if not self.proc or self.proc.poll() is not None:
+                self.log(f"[명령 무시] 서버가 꺼져 있습니다: {cmd}", "warn")
+                return False
+            try:
+                self.proc.stdin.write(cmd + "\n")
+                self.proc.stdin.flush()
+                self.log(f"> {cmd}", "system")
+                return True
+            except Exception as e:
+                self.log(f"[명령 실패] {e}", "error")
+                return False
+
+        # ---------- 서버 제어 ----------
+        def _set_state(self, state):
+            self.state = state
+            labels = {"stopped": ("● 꺼짐", DIM),
+                      "starting": ("● 시작 중", WARN),
+                      "running": ("● 실행 중", ACCENT),
+                      "stopping": ("● 종료 중", WARN)}
+            text, color = labels[state]
+            self.status_var.set(text)
+            self.status_label.configure(foreground=color)
+            running = state in ("starting", "running", "stopping")
+            self.start_btn.configure(
+                state="disabled" if running else "normal")
+            self.stop_btn.configure(
+                state="normal" if state in ("starting", "running")
+                else "disabled")
+            self.restart_btn.configure(
+                state="normal" if state == "running" else "disabled")
+            self.kill_btn.configure(
+                state="normal" if running else "disabled")
+
+        def on_start(self):
+            self.pending_restart_at = None
+            cfg = self.collect_settings()
+            save_config(cfg)
+            try:
+                cmd, desc = build_launch_command(cfg)
+            except ValueError as e:
+                from tkinter import messagebox
+                messagebox.showerror("서버 시작 실패", str(e))
+                return
+            self.log(f"[서버] 시작합니다 ({desc}): {cmd}", "system")
+            try:
+                self.proc = subprocess.Popen(
+                    cmd, cwd=cfg["server_dir"],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, text=True,
+                    encoding="utf-8", errors="replace", bufsize=1,
+                    shell=isinstance(cmd, str))
+            except Exception as e:
+                from tkinter import messagebox
+                messagebox.showerror("서버 시작 실패", f"프로세스 실행 실패: {e}")
+                self.proc = None
+                return
+            self.started_at = time.time()
+            self.players.clear()
+            self.tps = None
+            self._set_state("starting")
+            threading.Thread(target=self._reader, daemon=True).start()
+
+        def _reader(self):
+            proc = self.proc
+            try:
+                for line in proc.stdout:
+                    line = line.rstrip("\r\n")
+                    self._handle_server_line(line)
+            except Exception:
+                pass
+            code = proc.wait()
+            self.log_queue.put((f"[서버] 프로세스 종료 (exit code {code})",
+                                "system"))
+            self.root.after(0, lambda: self._on_process_exit(code))
+
+        def _handle_server_line(self, line):
+            # TPS 자동 조회 응답은 콘솔을 오염시키지 않게 숨김
+            tps_info = parse_tps(line)
+            if tps_info:
+                if tps_info[0] is not None:
+                    self.tps = tps_info[0]
+                if tps_info[1] is not None:
+                    self.tick_ms = tps_info[1]
+                if time.time() < self.suppress_tps_until:
+                    return
+            join = parse_join(line)
+            if join:
+                self.players.add(join)
+            leave = parse_leave(line)
+            if leave:
+                self.players.discard(leave)
+            lst = parse_list(line)
+            if lst:
+                _cur, mx, names = lst
+                self.max_players = mx
+                if names or _cur == 0:
+                    self.players = set(names)
+            if RE_DONE.search(line) and self.state == "starting":
+                self.root.after(0, lambda: self._set_state("running"))
+                self.log("[서버] 시작 완료!", "system")
+            self.log(line, classify_line(line))
+
+        def _on_process_exit(self, code):
+            was_stopping = self.state == "stopping"
+            self.proc = None
+            self.started_at = None
+            self.players.clear()
+            self.tps = None
+            self._set_state("stopped")
+            if self.pending_restart_at is not None:
+                return  # 재시작 예약이 처리
+            if was_stopping:
+                return
+            if self.cfg.get("auto_restart_crash"):
+                delay = int(self.cfg.get("auto_restart_delay_sec", 10))
+                self.log(f"[서버] 비정상 종료 감지. {delay}초 뒤 자동 재시작"
+                         "합니다. (취소하려면 [서버 시작]을 누르세요)", "warn")
+                self.pending_restart_at = time.time() + delay
+                self.restart_reason = "크래시 자동 재시작"
+
+        def on_stop(self):
+            self.pending_restart_at = None
+            if self.proc and self.proc.poll() is None:
+                self._set_state("stopping")
+                self.send_command("stop")
+            else:
+                self._set_state("stopped")
+
+        def on_kill(self):
+            from tkinter import messagebox
+            if not messagebox.askyesno(
+                    "강제 종료",
+                    "서버를 강제 종료하면 월드 데이터가 손상될 수 있습니다.\n"
+                    "정말 강제 종료할까요?"):
+                return
+            self.pending_restart_at = None
+            if self.proc and self.proc.poll() is None:
+                try:
+                    if psutil:
+                        parent = psutil.Process(self.proc.pid)
+                        for child in parent.children(recursive=True):
+                            child.kill()
+                    self.proc.kill()
+                except Exception as e:
+                    self.log(f"[강제 종료 실패] {e}", "error")
+
+        def on_restart(self):
+            if self.state != "running":
+                return
+            self.log("[서버] 재시작합니다.", "system")
+            self.pending_restart_at = time.time() + 3
+            self.restart_reason = "수동 재시작"
+            self._set_state("stopping")
+            self.send_command("stop")
+
+        # ---------- 백업 ----------
+        def backup_dir(self):
+            d = (self.cfg.get("backup_dir") or "").strip()
+            if d:
+                return d
+            return os.path.join(self.cfg.get("server_dir", ""), "backups")
+
+        def refresh_backup_list(self):
+            try:
+                self.backup_list.delete(0, "end")
+                d = self.backup_dir()
+                if os.path.isdir(d):
+                    files = sorted(
+                        (f for f in os.listdir(d) if f.endswith(".zip")),
+                        reverse=True)
+                    for f in files:
+                        size = os.path.getsize(os.path.join(d, f))
+                        self.backup_list.insert(
+                            "end", f"{f}  ({human_bytes(size)})")
+            except Exception:
+                pass
+
+        def open_backup_dir(self):
+            d = self.backup_dir()
+            os.makedirs(d, exist_ok=True)
+            try:
+                os.startfile(d)  # Windows
+            except Exception:
+                self.log(f"[백업] 폴더: {d}", "system")
+
+        def on_backup(self):
+            if self.busy:
+                self.log("[백업] 다른 작업이 진행 중입니다.", "warn")
+                return
+            self.collect_settings()
+            threading.Thread(target=self._backup_worker, daemon=True).start()
+
+        def _backup_worker(self):
+            self.busy = True
+            try:
+                running = self.proc and self.proc.poll() is None
+                if running:
+                    self.log("[백업] save-off → save-all flush 실행", "system")
+                    self.send_command("save-off")
+                    self.send_command("save-all flush")
+                    time.sleep(3)
+                self.log("[백업] 월드 압축 중...", "system")
+                self._show_progress(True)
+                dest = make_backup(
+                    self.cfg["server_dir"],
+                    (self.cfg.get("world_dirs") or "world").split(","),
+                    self.backup_dir(),
+                    progress_cb=lambda d, t: self._set_progress(d, t))
+                removed = prune_backups(
+                    self.backup_dir(), int(self.cfg.get("backup_keep", 10)))
+                self.log(f"[백업] 완료: {os.path.basename(dest)}"
+                         f" ({human_bytes(os.path.getsize(dest))})"
+                         + (f", 오래된 백업 {len(removed)}개 삭제"
+                            if removed else ""), "system")
+                self.last_backup_at = time.time()
+                self.root.after(0, self.refresh_backup_list)
+            except Exception as e:
+                self.log(f"[백업 실패] {e}", "error")
+            finally:
+                if self.proc and self.proc.poll() is None:
+                    self.send_command("save-on")
+                self._show_progress(False)
+                self.busy = False
+
+        # ---------- 모드팩 동기화 ----------
+        def on_sync(self):
+            from tkinter import messagebox
+            if self.busy:
+                self.log("[동기화] 다른 작업이 진행 중입니다.", "warn")
+                return
+            if self.state in ("starting", "running"):
+                if not messagebox.askyesno(
+                        "모드팩 동기화",
+                        "서버가 실행 중입니다. 동기화하면 mods가 교체되어\n"
+                        "서버가 불안정해질 수 있습니다. 계속할까요?"):
+                    return
+            self.collect_settings()
+            threading.Thread(target=self._sync_worker, daemon=True).start()
+
+        def _sync_worker(self):
+            self.busy = True
+            try:
+                self._show_progress(True)
+                result = sync_pack(
+                    self.cfg,
+                    log_cb=lambda m: self.log(m, "system"),
+                    progress_cb=lambda d, t, _s: self._set_progress(d, t))
+                self.cfg["last_pack_version"] = result["version"]
+                save_config(self.cfg)
+                lines = [f"모드팩 {result['version']} 동기화 완료",
+                         f"파일 {result['copied']}개 적용"]
+                if result["disabled"]:
+                    lines.append("\n비활성화한 클라이언트 모드 "
+                                 f"({len(result['disabled'])}개, "
+                                 ".jar.disabled로 이름 변경):")
+                    lines += [f"· {n} — {r}" for n, r in result["disabled"]]
+                if result["ambiguous"]:
+                    lines.append("\n판정이 애매해 그대로 둔 모드 "
+                                 f"({len(result['ambiguous'])}개):")
+                    lines += [f"· {n} — {r}" for n, r in result["ambiguous"]]
+                    lines.append("필요하면 설정의 수동 제외 패턴에 추가하세요.")
+                from tkinter import messagebox
+                self.root.after(0, lambda: messagebox.showinfo(
+                    "모드팩 동기화 결과", "\n".join(lines)))
+            except Exception as e:
+                self.log(f"[동기화 실패] {e}", "error")
+                from tkinter import messagebox
+                self.root.after(0, lambda: messagebox.showerror(
+                    "모드팩 동기화 실패", str(e)))
+            finally:
+                self._show_progress(False)
+                self.busy = False
+
+        # ---------- 자가 업데이트 ----------
+        def on_check_update(self):
+            if self.busy:
+                return
+            threading.Thread(target=self._update_check_worker,
+                             daemon=True).start()
+
+        def _update_check_worker(self):
+            try:
+                self.log("[업데이트] 최신 릴리스 확인 중...", "system")
+                tag, asset, newer = check_self_update()
+                if not newer:
+                    self.log(f"[업데이트] 현재 v{APP_VERSION}가 최신입니다 "
+                             f"(릴리스 {tag}).", "system")
+                    return
+                if not getattr(sys, "frozen", False):
+                    self.log(f"[업데이트] 새 버전 {tag}가 있지만 개발 모드라 "
+                             "자가 업데이트를 할 수 없습니다. 릴리스 exe를 "
+                             "받아 교체하세요.", "warn")
+                    return
+                from tkinter import messagebox
+                msg = f"새 버전 {tag}가 있습니다. 지금 업데이트할까요?"
+                if self.state in ("starting", "running"):
+                    msg += ("\n\n서버가 실행 중입니다. 업데이트하면 이 프로그램이"
+                            " 재시작되고 서버 콘솔 연결이 끊깁니다.\n"
+                            "(서버 프로세스는 계속 실행되지만 제어가 안 됩니다)")
+                if not messagebox.askyesno("업데이트", msg):
+                    return
+                self.busy = True
+                self._show_progress(True)
+                self.log(f"[업데이트] {tag} 다운로드 중...", "system")
+                perform_self_update(
+                    asset,
+                    progress_cb=lambda d, t: self._set_progress(d, t))
+                self.log("[업데이트] 교체 스크립트 실행. 프로그램을 종료합니다.",
+                         "system")
+                self.root.after(500, self.root.destroy)
+            except Exception as e:
+                self.log(f"[업데이트 실패] {e}", "error")
+            finally:
+                self._show_progress(False)
+                self.busy = False
+
+        # ---------- 진행률 ----------
+        def _show_progress(self, show):
+            def _do():
+                if show:
+                    self.progress.pack(fill="x", padx=10)
+                    self.progress["value"] = 0
+                else:
+                    self.progress.pack_forget()
+            self.root.after(0, _do)
+
+        def _set_progress(self, done, total):
+            if total:
+                pct = done * 100 / total
+                self.root.after(
+                    0, lambda: self.progress.configure(value=pct))
+
+        # ---------- 주기 작업 ----------
+        def _tick(self):
+            now = time.time()
+            # 재시작 예약
+            if self.pending_restart_at and now >= self.pending_restart_at:
+                if not self.proc or self.proc.poll() is not None:
+                    self.pending_restart_at = None
+                    self.log(f"[서버] {self.restart_reason} 실행", "system")
+                    self.on_start()
+                elif now > self.pending_restart_at + 60:
+                    self.pending_restart_at = None
+                    self.log("[서버] 종료가 늦어 재시작 예약을 취소했습니다.",
+                             "warn")
+            # TPS 조회
+            poll = int(self.cfg.get("tps_poll_sec", 30) or 0)
+            if poll and self.state == "running" \
+                    and now - self.last_tps_poll >= poll:
+                self.last_tps_poll = now
+                self.suppress_tps_until = now + 5
+                try:
+                    self.proc.stdin.write("forge tps\n")
+                    self.proc.stdin.flush()
+                except Exception:
+                    pass
+            # 자동 백업
+            hours = float(self.cfg.get("auto_backup_hours", 0) or 0)
+            if hours and not self.busy \
+                    and now - self.last_backup_at >= hours * 3600:
+                self.log("[백업] 자동 백업 시작", "system")
+                self.on_backup()
+            # 정기 재시작
+            sched = (self.cfg.get("scheduled_restart_time") or "").strip()
+            if sched and self.state == "running":
+                m = re.match(r"(\d{1,2}):(\d{2})", sched)
+                if m:
+                    target = datetime.now().replace(
+                        hour=int(m.group(1)), minute=int(m.group(2)),
+                        second=0, microsecond=0)
+                    delta = (target - datetime.now()).total_seconds()
+                    today = datetime.now().date()
+                    if 0 < delta <= 60 \
+                            and self.last_sched_warn_date != today:
+                        self.last_sched_warn_date = today
+                        self.send_command(
+                            "say [공지] 1분 뒤 서버 정기 재시작이 있습니다.")
+                    elif -60 < delta <= 0:
+                        self.log("[서버] 정기 재시작 실행", "system")
+                        self.cfg["scheduled_restart_time"] = sched
+                        self.on_restart()
+            self._refresh_monitor(now)
+            self.root.after(1000, self._tick)
+
+        def _refresh_monitor(self, now):
+            uptime = fmt_uptime(now - self.started_at) \
+                if self.started_at else "-"
+            tps_txt = f"{self.tps:.1f}" if self.tps is not None else "-"
+            self.info_var.set(
+                f"업타임 {uptime} · 플레이어 {len(self.players)}"
+                f"{'/' + str(self.max_players) if self.max_players else ''}"
+                f" · TPS {tps_txt}")
+            # 플레이어 목록
+            current = list(self.player_list.get(0, "end"))
+            names = sorted(self.players)
+            if current != names:
+                self.player_list.delete(0, "end")
+                for n in names:
+                    self.player_list.insert("end", n)
+            # RAM/CPU
+            lines = [f"상태: {self.state}", f"업타임: {uptime}",
+                     f"TPS: {tps_txt}"
+                     + (f" (tick {self.tick_ms:.1f}ms)"
+                        if self.tick_ms is not None else "")]
+            if psutil and self.proc and self.proc.poll() is None:
+                try:
+                    p = psutil.Process(self.proc.pid)
+                    procs = [p] + p.children(recursive=True)
+                    rss = sum(x.memory_info().rss for x in procs
+                              if x.is_running())
+                    cpu = sum(x.cpu_percent(interval=None) for x in procs
+                              if x.is_running())
+                    lines.append(f"서버 RAM: {human_bytes(rss)}")
+                    lines.append(f"서버 CPU: {cpu:.0f}%")
+                except Exception:
+                    pass
+            if psutil:
+                vm = psutil.virtual_memory()
+                lines.append(f"시스템 RAM: {human_bytes(vm.used)} / "
+                             f"{human_bytes(vm.total)} ({vm.percent:.0f}%)")
+            if self.cfg.get("last_pack_version"):
+                lines.append(f"모드팩 버전: {self.cfg['last_pack_version']}")
+            self.monitor_var.set("\n".join(lines))
+
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    run_gui()
