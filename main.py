@@ -28,7 +28,7 @@ import zipfile
 from datetime import datetime, timedelta
 
 APP_NAME = "Raks Create Server"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 UPDATE_REPO = "BroRaks/Create-Server"   # 자가 업데이트 확인 레포
 PACK_REPO = "BroRaks/Create"            # 모드팩(pack.zip) 레포
 EXE_ASSET_NAME = "CreateServer.exe"     # 릴리스 자산 이름 (워크플로와 일치)
@@ -51,25 +51,19 @@ def app_dir():
 
 CONFIG_PATH = os.path.join(app_dir(), "config.json")
 
-# 클라이언트 전용 모드 제외 기본 패턴 (파일명 fnmatch, 소문자 비교)
-# JEI는 서버에 있어도 무해하고 레시피 동기화에 쓰이므로 제외하지 않는다.
+# 전용 서버 시작을 막는다고 실측으로 확인된 모드의 파일명 패턴
+# (파일명 fnmatch, 소문자 비교). 메타데이터(modId)를 못 읽었을 때
+# 애매 판정 힌트로만 쓴다 — 이것만으로는 비활성화하지 않는다.
+# 2026-12-14, Create 1.4.33 팩(모드 132개)을 NeoForge 21.1.268
+# 전용 서버에 전부 넣고 부팅해 확인했다. 아래 5개만 끄면 Done 도달.
+# FancyMenu, Iris, EntityCulling, Xaero 계열 등 나머지는 전부 켜진
+# 상태로 서버가 정상 시작되므로 빼지 않는다.
 DEFAULT_EXCLUDE_PATTERNS = [
-    "*fancymenu*", "*konkrete*", "*melody*",
-    "*sodium*", "*iris*", "*entityculling*",
-    "*xaero*", "*journeymap*",
-    "*shoulder-surfing*", "*shouldersurfing*",
-    "*oculus*", "*embeddium*", "*rubidium*",
-    "*betterf3*", "*controlling*", "*searchables*",
-    "*mouse-tweaks*", "*mousetweaks*",
-    "*inventoryprofiles*", "*inventory-profiles*",
-    "*appleskin*", "*jade*", "*wthit*", "*theoneprobe*",
-    "*modmenu*", "*catalogue*", "*configured*",
-    "*reeses-sodium-options*", "*sodium-extra*",
-    "*createbetterfps*", "*create-better-fps*",
-    "*iris-flywheel-compat*", "*flywheel*compat*",
-    "*immediatelyfast*", "*ferritecore*client*",
-    "*dynamic-fps*", "*dynamicfps*",
-    "*fancymenu*", "*drippy*loading*",
+    "sodium-*.jar",
+    "cwb-*.jar",
+    "wi-zoom-*.jar",
+    "iris-flywheel-compat-*.jar",
+    "status-effect-bars-*.jar",
 ]
 
 DEFAULT_CONFIG = {
@@ -264,28 +258,25 @@ def download_file(url, dest, progress_cb=None, timeout=60):
 # ----------------------------------------------------------------------
 # 모드 jar 메타데이터 판정 (서버에서 못 쓰는 모드 자동 비활성화)
 # ----------------------------------------------------------------------
-# 확실한 클라이언트 전용 modId만 넣는다. 서버에서도 동작하는 모드
-# (modernfix, ferritecore, appleskin, jade 등)는 넣지 않는다.
-KNOWN_CLIENT_MODIDS = {
-    "fancymenu", "konkrete", "melody",
-    "sodium", "iris", "oculus", "embeddium", "rubidium",
-    "entityculling", "immediatelyfast", "createbetterfps",
-    "xaerominimap", "xaeroworldmap", "journeymap",
-    "betterf3", "controlling", "searchables",
-    "mousetweaks", "inventoryprofilesnext",
-    "shoulder_surfing_reloaded", "shouldersurfing",
-    "dynamic_fps", "dynamicfps",
-    "reeses_sodium_options", "sodium_extra", "sodiumoptionsapi",
-    "modmenu", "catalogue", "configured",
-    "drippyloadingscreen", "fancymenu_animation",
-    "irisflw", "iris-flywheel-compat",
-    "entity_texture_features", "entity_model_features",
-    "not_enough_animations", "freshanimations",
-    "ambientsounds", "presencefootsteps",
-    "chat_heads", "chatheads", "betterthirdperson",
-    "firstperson", "first-person-model",
-    "freecam", "zoomify", "ok_zoomer",
-    "itemphysic", "item_physics",
+# 전용 서버 시작을 실제로 막는다고 부팅 테스트로 확인된 modId만 넣는다.
+# 추측으로 빼지 않는다. 실측: 2026-12-14, Create 1.4.33 팩 모드 132개를
+# NeoForge 21.1.268 전용 서버에 전부 넣고 켜서, 크래시 원인이 된 것만
+# 하나씩 비활성화했다. 아래 5개만 끄면 나머지 127개(FancyMenu, Iris,
+# EntityCulling, Xaero 월드맵/미니맵/unified-xaero-worldmap 등 포함)는
+# 전부 켜진 상태로 서버가 Done까지 정상 시작된다.
+SERVER_BLOCKING_MODIDS = {
+    # SodiumWorkarounds 부트스트랩이 org.lwjgl.Version을 찾다
+    # NoClassDefFoundError로 메인 스레드 종료
+    "sodium",
+    # CWB$NeoForge 클래스 로드 시 invalid dist DEDICATED_SERVER
+    "cwb",
+    # WiZoom 정적 초기화에서 net/minecraft/client/Minecraft 로드 시도
+    "wi_zoom",
+    # Iris Flywheel Compat 초기화에서 client/gui Screen 로드 시도
+    "irisflw",
+    # Fabric environment=client — Connector가 서버에서 로드 거부,
+    # 모드 로딩 실패로 처리됨
+    "status-effect-bars",
 }
 
 
@@ -370,8 +361,10 @@ def decide_mod(filename, info, manual_exclude, force_include,
     반환: (action, reason)
       action = 'disable' | 'keep' | 'ambiguous'
     - 강제 포함 패턴에 걸리면 무조건 keep
-    - 수동 제외 패턴 / 알려진 클라이언트 modId / Fabric environment=client
-      이면 disable (이유 명시)
+    - 수동 제외 패턴 / 실측으로 확인된 서버 시작 차단 modId /
+      순수 Fabric jar의 environment=client(Connector가 서버에서 로드
+      거부 — NeoForge 메타데이터가 같이 있는 듀얼 로더 jar는 서버에서
+      정상 로드되므로 제외)면 disable (이유 명시)
     - 힌트 패턴(기본 목록)에만 걸리면 ambiguous (비활성화하지 않음)
     """
     hint_patterns = hint_patterns if hint_patterns is not None \
@@ -381,15 +374,16 @@ def decide_mod(filename, info, manual_exclude, force_include,
     if is_excluded(filename, manual_exclude or []):
         return "disable", "수동 제외 목록"
     for mid in info.get("mod_ids", []):
-        if mid in KNOWN_CLIENT_MODIDS:
-            return "disable", f"클라이언트 전용 모드 (modId={mid})"
-    if (info.get("fabric_env") or "").lower() == "client":
-        return "disable", "Fabric environment=client"
+        if mid in SERVER_BLOCKING_MODIDS:
+            return "disable", f"서버 시작을 막는 모드 (실측 확인, modId={mid})"
+    if (info.get("fabric_env") or "").lower() == "client" \
+            and info.get("source") == "fabric.mod.json":
+        return "disable", "Fabric environment=client (순수 Fabric jar)"
     sides = info.get("dep_sides") or []
     if sides and all(s == "CLIENT" for s in sides):
         return "ambiguous", "의존성 side가 전부 CLIENT (애매)"
     if is_excluded(filename, hint_patterns):
-        return "ambiguous", "파일명이 클라이언트 모드 패턴과 유사 (애매)"
+        return "ambiguous", "파일명이 서버 차단 모드 패턴과 유사 (애매)"
     return "keep", ""
 
 
