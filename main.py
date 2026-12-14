@@ -28,10 +28,14 @@ import zipfile
 from datetime import datetime, timedelta
 
 APP_NAME = "Raks Create Server"
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"
 UPDATE_REPO = "BroRaks/Create-Server"   # 자가 업데이트 확인 레포
 PACK_REPO = "BroRaks/Create"            # 모드팩(pack.zip) 레포
 EXE_ASSET_NAME = "CreateServer.exe"     # 릴리스 자산 이름 (워크플로와 일치)
+# NeoForge 21.1의 TPS 명령. 구 Forge의 "forge tps"는 Unknown command로 거부된다.
+# 근거: neoforge-21.1.268-universal.jar의 TPSCommand 클래스와
+# lang 키 commands.neoforge.tps.overall/dimension 확인 (2026-12-14).
+TPS_COMMAND = "neoforge tps"
 
 try:
     import psutil
@@ -120,6 +124,16 @@ RE_LIST = re.compile(
     r"There are (\d+) of a max of (\d+) players online:?\s*(.*)$")
 RE_TPS = re.compile(r"Mean TPS:\s*([0-9]+(?:\.[0-9]+)?)")
 RE_TICK_MS = re.compile(r"Mean tick time:\s*([0-9]+(?:\.[0-9]+)?)\s*ms")
+# NeoForge 21.1.268 실제 출력 (universal jar lang 파일 확인):
+#   en: "Overall: 20.00 TPS (5.00 ms/tick)"
+#       "minecraft:overworld: 20.00 TPS (5.00 ms/tick)"
+#   ko: "전체: 20.00 TPS(초당 5.00틱)"  (두 번째 값은 ms/tick인데 번역이 이렇다)
+RE_TPS_OVERALL = re.compile(
+    r"(?:Overall|전체):\s*([0-9]+(?:[.,][0-9]+)?)\s*TPS\s*"
+    r"\(\s*(?:초당\s*)?([0-9]+(?:[.,][0-9]+)?)\s*(?:ms/tick|틱)\)")
+RE_TPS_DIMENSION = re.compile(
+    r":\s*[0-9]+(?:[.,][0-9]+)?\s*TPS\s*"
+    r"\(\s*(?:초당\s*)?[0-9]+(?:[.,][0-9]+)?\s*(?:ms/tick|틱)\)")
 RE_DONE = re.compile(r'Done \([0-9.]+s\)! For help, type "help"')
 RE_CHAT = re.compile(r"\[Server thread/INFO\]: <[^>]+> ")
 RE_WARN = re.compile(r"/WARN\]")
@@ -187,8 +201,19 @@ def parse_list(line):
     return int(m.group(1)), int(m.group(2)), names
 
 
+def _to_float(text):
+    return float(text.replace(",", "."))
+
+
 def parse_tps(line):
-    """forge tps 응답 한 줄 -> (tps, tick_ms) 중 찾은 값, 없으면 None"""
+    """
+    neoforge tps 응답 -> (tps, tick_ms) 또는 None.
+    차원별 줄이 전체 값을 덮어쓰지 않도록 Overall/전체 줄만 값으로 쓴다.
+    구 Forge 형식(Mean TPS/Mean tick time)도 함께 받는다.
+    """
+    m = RE_TPS_OVERALL.search(line)
+    if m:
+        return _to_float(m.group(1)), _to_float(m.group(2))
     tps = RE_TPS.search(line)
     ms = RE_TICK_MS.search(line)
     if not tps and not ms:
@@ -198,8 +223,11 @@ def parse_tps(line):
 
 
 def is_tps_line(line):
-    return ("Mean TPS" in line or "Mean tick time" in line
-            or line.rstrip().endswith("TPS from last 1m, 5m, 15m:"))
+    """자동 조회 응답 숨김 대상인지 (전체/차원별/구 형식 모두)."""
+    return bool(RE_TPS_OVERALL.search(line)
+                or RE_TPS_DIMENSION.search(line)
+                or "Mean TPS" in line or "Mean tick time" in line
+                or line.rstrip().endswith("TPS from last 1m, 5m, 15m:"))
 
 
 def is_excluded(filename, patterns):
@@ -281,6 +309,9 @@ def download_file(url, dest, progress_cb=None, timeout=60):
                 done += len(chunk)
                 if progress_cb:
                     progress_cb(done, total)
+    if total and done != total:
+        raise RuntimeError(
+            f"다운로드가 불완전합니다: {done}/{total} bytes")
     return dest
 
 
@@ -680,6 +711,77 @@ def sync_pack(cfg, log_cb, progress_cb=None):
     return result
 
 
+def sync_kubejs(cfg, log_cb, progress_cb=None):
+    """
+    pack.zip을 받아 kubejs 폴더만 서버 폴더에 동기화.
+    mods/config는 건드리지 않고 모드 비활성화 판정도 하지 않는다.
+    기존 kubejs는 교체 방식(삭제된 스크립트가 남지 않게)이며,
+    백업 옵션이 켜져 있으면 _kubejs_backup_<시각>으로 옮겨 둔다.
+    반환: 결과 dict {version, copied:int}
+    """
+    server_dir = cfg.get("server_dir", "").strip()
+    if not server_dir or not os.path.isdir(server_dir):
+        raise ValueError("서버 폴더가 올바르지 않습니다.")
+    info = fetch_pack_info()
+    if not info["pack_asset"]:
+        raise ValueError("최신 릴리스에 pack.zip이 없습니다.")
+    version = (info["manifest"] or {}).get("version") or info["tag"]
+    log_cb(f"[KubeJS 동기화] 모드팩 버전 {version} 다운로드 중...")
+    tmp_zip = os.path.join(app_dir(), "_pack_download.zip")
+    download_file(info["pack_asset"]["browser_download_url"], tmp_zip,
+                  progress_cb=lambda d, t: progress_cb and progress_cb(
+                      d, t, "다운로드"))
+    copied = 0
+    try:
+        with zipfile.ZipFile(tmp_zip) as z:
+            names = z.namelist()
+            prefix = ""
+            if names and all(n.startswith("pack/") for n in names
+                             if not n.endswith("/")):
+                prefix = "pack/"
+            entries = []
+            for name in names:
+                if name.endswith("/"):
+                    continue
+                rel = name[len(prefix):] if prefix else name
+                if rel.split("/")[0] != "kubejs":
+                    continue
+                if ".." in rel.split("/"):
+                    continue
+                entries.append((name, rel))
+            if not entries:
+                raise ValueError("pack.zip에 kubejs 폴더가 없습니다.")
+            # 기존 kubejs 교체 (백업 옵션 존중)
+            kubejs_dir = os.path.join(server_dir, "kubejs")
+            if os.path.isdir(kubejs_dir) and os.listdir(kubejs_dir):
+                if cfg.get("sync_backup_old_mods", True):
+                    bak = os.path.join(
+                        server_dir,
+                        "_kubejs_backup_"
+                        + datetime.now().strftime("%Y%m%d-%H%M%S"))
+                    shutil.move(kubejs_dir, bak)
+                    log_cb(f"[KubeJS 동기화] 기존 kubejs를 "
+                           f"{os.path.basename(bak)} 로 백업했습니다.")
+                else:
+                    shutil.rmtree(kubejs_dir)
+            total = len(entries)
+            for name, rel in entries:
+                dest = os.path.join(server_dir, rel)
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                with open(dest, "wb") as f:
+                    f.write(z.read(name))
+                copied += 1
+                if progress_cb and total:
+                    progress_cb(copied, total, "KubeJS 동기화")
+    finally:
+        try:
+            os.remove(tmp_zip)
+        except OSError:
+            pass
+    log_cb(f"[KubeJS 동기화] 완료: 파일 {copied}개")
+    return {"version": version, "copied": copied}
+
+
 # ----------------------------------------------------------------------
 # 자가 업데이트 (BroRaks/Create-Server 릴리스)
 # ----------------------------------------------------------------------
@@ -691,10 +793,169 @@ def check_self_update():
     return tag, asset, is_newer(tag)
 
 
+def validate_downloaded_exe(path, expected_size=None):
+    """
+    다운로드한 exe가 완전한지 검증한다. 불완전하면 RuntimeError.
+    - 릴리스 자산 크기와 정확히 일치하는지 (크기를 알 때)
+    - 최소 크기, MZ 헤더, PE 시그니처 확인
+    불완전한 exe로 교체하면 PyInstaller가 임시 폴더에 python312.dll을
+    제대로 풀지 못해 "Failed to load Python DLL" 오류가 난다.
+    """
+    try:
+        size = os.path.getsize(path)
+    except OSError as e:
+        raise RuntimeError(f"다운로드한 파일을 찾을 수 없습니다: {e}")
+    if expected_size:
+        try:
+            expected_size = int(expected_size)
+        except (TypeError, ValueError):
+            expected_size = None
+    if expected_size and size != expected_size:
+        raise RuntimeError(
+            f"다운로드가 불완전합니다: {size}/{expected_size} bytes. "
+            "교체하지 않았습니다. 다시 시도하세요.")
+    if size < 1024 * 1024:
+        raise RuntimeError(
+            f"다운로드한 파일이 너무 작습니다: {size} bytes. "
+            "교체하지 않았습니다.")
+    with open(path, "rb") as f:
+        header = f.read(0x40)
+        if len(header) < 0x40 or header[:2] != b"MZ":
+            raise RuntimeError("다운로드한 파일이 exe 형식이 아닙니다. "
+                               "교체하지 않았습니다.")
+        pe_offset = int.from_bytes(header[0x3C:0x40], "little")
+        if pe_offset <= 0 or pe_offset > size - 4:
+            raise RuntimeError("다운로드한 exe 헤더가 손상됐습니다. "
+                               "교체하지 않았습니다.")
+        f.seek(pe_offset)
+        if f.read(4) != b"PE\x00\x00":
+            raise RuntimeError("다운로드한 exe 헤더가 손상됐습니다. "
+                               "교체하지 않았습니다.")
+    return size
+
+
+def build_update_bat_script():
+    """
+    종료 후 교체+재실행 배치 스크립트 (순수 ASCII, 경로는 환경변수로 전달).
+    - 기존 PID와 같은 이름의 프로세스(PyInstaller 부트로더 포함)가
+      완전히 사라질 때까지 대기 (타임아웃 시 교체하지 않고 중단)
+    - PyInstaller 임시 추출 폴더(_MEI) 정리 경합을 피하려 짧게 대기
+    - 구 exe를 .old로 백업한 뒤 새 exe로 교체 (각각 재시도 루프)
+    - 새 exe 실행 후 프로세스가 살아있는지 확인, 실패하면 .old로 복원
+    - 성공하면 .old와 업데이트 잠금을 정리
+    """
+    lines = [
+        "@echo off",
+        "setlocal EnableExtensions",
+        'set "NEW=%CS_UPDATE_NEW%"',
+        'set "CUR=%CS_UPDATE_CUR%"',
+        'set "OLD=%CUR%.old"',
+        'set "DIR=%CS_UPDATE_DIR%"',
+        'set "PID=%CS_UPDATE_PID%"',
+        'set "IMAGE=%CS_UPDATE_IMAGE%"',
+        'set "LOCK=%CS_UPDATE_LOCK%"',
+        "set /a WAITED=0",
+        ":wait_pid",
+        'tasklist /FI "PID eq %PID%" /NH 2>nul | find "%PID%" >nul',
+        "if errorlevel 1 goto pid_gone",
+        "if %WAITED% GEQ 120 goto abort",
+        "ping -n 2 127.0.0.1 >nul",
+        "set /a WAITED+=1",
+        "goto wait_pid",
+        ":pid_gone",
+        "set /a WAITED=0",
+        ":wait_image",
+        'tasklist /FI "IMAGENAME eq %IMAGE%" /NH 2>nul | find /I "%IMAGE%" >nul',
+        "if errorlevel 1 goto image_gone",
+        "if %WAITED% GEQ 30 goto abort",
+        "ping -n 2 127.0.0.1 >nul",
+        "set /a WAITED+=1",
+        "goto wait_image",
+        ":image_gone",
+        "ping -n 3 127.0.0.1 >nul",
+        'if exist "%OLD%" del /f /q "%OLD%" >nul 2>&1',
+        "set /a TRIED=0",
+        ":backup_old",
+        'move /y "%CUR%" "%OLD%" >nul 2>&1',
+        "if not errorlevel 1 goto install_new",
+        "set /a TRIED+=1",
+        "if %TRIED% GEQ 30 goto abort_replace",
+        "ping -n 2 127.0.0.1 >nul",
+        "goto backup_old",
+        ":install_new",
+        "set /a TRIED=0",
+        ":move_new",
+        'move /y "%NEW%" "%CUR%" >nul 2>&1',
+        "if not errorlevel 1 goto launch_new",
+        "set /a TRIED+=1",
+        "if %TRIED% GEQ 30 goto restore_old",
+        "ping -n 2 127.0.0.1 >nul",
+        "goto move_new",
+        ":launch_new",
+        "ping -n 3 127.0.0.1 >nul",
+        'start "" /D "%DIR%" "%CUR%"',
+        "ping -n 9 127.0.0.1 >nul",
+        'tasklist /FI "IMAGENAME eq %IMAGE%" /NH 2>nul | find /I "%IMAGE%" >nul',
+        "if errorlevel 1 goto restore_old",
+        # .old 백업은 여기서 지우지 않는다. 새 버전이 GUI까지 정상 기동하면
+        # cleanup_update_backup()이 지우고, DLL 오류 대화상자처럼 프로세스만
+        # 살아있는 실패에서는 백업이 남아 수동 복원이 가능하다.
+        "goto cleanup",
+        ":restore_old",
+        'del /f /q "%CUR%" >nul 2>&1',
+        'if exist "%OLD%" move /y "%OLD%" "%CUR%" >nul 2>&1',
+        "ping -n 3 127.0.0.1 >nul",
+        'if exist "%CUR%" start "" /D "%DIR%" "%CUR%"',
+        "goto cleanup",
+        ":abort_replace",
+        'if exist "%CUR%" start "" /D "%DIR%" "%CUR%"',
+        "goto cleanup",
+        ":abort",
+        ":cleanup",
+        'if exist "%NEW%" del /f /q "%NEW%" >nul 2>&1',
+        'if defined LOCK rmdir /s /q "%LOCK%" >nul 2>&1',
+        '(goto) 2>nul & del "%~f0"',
+        "exit /b 0",
+    ]
+    return "\r\n".join(lines) + "\r\n"
+
+
+def _acquire_update_lock():
+    """업데이트 중복 실행 방지 잠금 폴더. 오래된 잠금은 회수한다."""
+    import tempfile
+    lock = os.path.join(tempfile.gettempdir(), "createserver-update.lock")
+    try:
+        os.mkdir(lock)
+        return lock
+    except FileExistsError:
+        try:
+            age = time.time() - os.path.getmtime(lock)
+        except OSError:
+            age = 0
+        if age < 15 * 60:
+            raise RuntimeError("이미 업데이트가 진행 중입니다. "
+                               "잠시 후 다시 시도하세요.")
+        shutil.rmtree(lock, ignore_errors=True)
+        os.mkdir(lock)
+        return lock
+
+
+def cleanup_update_backup():
+    """새 버전이 정상 기동했으면 지난 업데이트의 .old 백업을 정리한다."""
+    if not getattr(sys, "frozen", False):
+        return
+    old = os.path.abspath(sys.executable) + ".old"
+    try:
+        os.remove(old)
+    except OSError:
+        pass
+
+
 def perform_self_update(asset, progress_cb=None):
     """
-    새 exe를 임시 폴더에 받고, 종료 후 교체+재실행하는 배치 스크립트를
-    실행한 뒤 True 반환 (호출자가 앱을 종료해야 한다).
+    새 exe를 임시 폴더에 받고 검증한 뒤, 종료 후 교체+재실행하는
+    배치 스크립트를 실행하고 True 반환 (호출자가 앱을 종료해야 한다).
+    검증에 실패하면 교체하지 않고 RuntimeError를 던진다.
     개발 모드(python 실행)에서는 RuntimeError.
     """
     if not getattr(sys, "frozen", False):
@@ -703,30 +964,37 @@ def perform_self_update(asset, progress_cb=None):
     if not asset:
         raise ValueError(f"릴리스에 {EXE_ASSET_NAME} 자산이 없습니다.")
     import tempfile
-    tmp_dir = tempfile.mkdtemp(prefix="createserver-update-")
-    new_exe = os.path.join(tmp_dir, EXE_ASSET_NAME)
-    download_file(asset["browser_download_url"], new_exe,
-                  progress_cb=lambda d, t: progress_cb and progress_cb(d, t))
-    current_exe = os.path.abspath(sys.executable)
-    bat = os.path.join(tmp_dir, "update.bat")
-    # 실행 중인 exe는 덮어쓸 수 없으므로, 앱 종료를 기다렸다가 교체 후 재실행
-    script = (
-        "@echo off\r\n"
-        "setlocal\r\n"
-        f'set "NEW={new_exe}"\r\n'
-        f'set "CUR={current_exe}"\r\n'
-        ":wait\r\n"
-        "timeout /t 1 /nobreak >nul\r\n"
-        'copy /y "%NEW%" "%CUR%" >nul 2>&1\r\n'
-        "if errorlevel 1 goto wait\r\n"
-        'start "" "%CUR%"\r\n'
-        'del "%NEW%"\r\n'
-        '(goto) 2>nul & del "%~f0"\r\n'
-    )
-    with open(bat, "w", encoding="ascii", errors="replace") as f:
-        f.write(script)
-    subprocess.Popen(["cmd", "/c", bat],
-                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    lock = _acquire_update_lock()
+    try:
+        tmp_dir = tempfile.mkdtemp(prefix="createserver-update-")
+        part_exe = os.path.join(tmp_dir, EXE_ASSET_NAME + ".part")
+        new_exe = os.path.join(tmp_dir, EXE_ASSET_NAME)
+        download_file(asset["browser_download_url"], part_exe,
+                      progress_cb=lambda d, t: progress_cb
+                      and progress_cb(d, t))
+        validate_downloaded_exe(part_exe,
+                                expected_size=asset.get("size"))
+        os.replace(part_exe, new_exe)
+        current_exe = os.path.abspath(sys.executable)
+        bat = os.path.join(tmp_dir, "update.bat")
+        with open(bat, "w", encoding="ascii") as f:
+            f.write(build_update_bat_script())
+        env = dict(os.environ)
+        env.update({
+            "CS_UPDATE_NEW": new_exe,
+            "CS_UPDATE_CUR": current_exe,
+            "CS_UPDATE_DIR": os.path.dirname(current_exe),
+            "CS_UPDATE_PID": str(os.getpid()),
+            "CS_UPDATE_IMAGE": os.path.basename(current_exe),
+            "CS_UPDATE_LOCK": lock,
+        })
+        subprocess.Popen(
+            ["cmd", "/c", bat], env=env,
+            cwd=os.path.dirname(current_exe),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except Exception:
+        shutil.rmtree(lock, ignore_errors=True)
+        raise
     return True
 
 
@@ -859,6 +1127,9 @@ def run_gui():
             self.sync_btn = ttk.Button(btns, text="모드팩 동기화",
                                        command=self.on_sync)
             self.sync_btn.pack(side="right", padx=6)
+            self.kubejs_btn = ttk.Button(btns, text="KubeJS만 동기화",
+                                         command=self.on_sync_kubejs)
+            self.kubejs_btn.pack(side="right", padx=6)
             self.backup_btn = ttk.Button(btns, text="지금 백업",
                                          command=self.on_backup)
             self.backup_btn.pack(side="right", padx=6)
@@ -904,7 +1175,7 @@ def run_gui():
             quick.pack(fill="x", pady=(6, 0))
             ttk.Label(quick, text="빠른 명령:", style="Dim.TLabel").pack(
                 side="left")
-            for label, cmd in (("list", "list"), ("tps", "forge tps"),
+            for label, cmd in (("list", "list"), ("tps", TPS_COMMAND),
                                ("save-all", "save-all"),
                                ("say 공지", "say "),
                                ("날씨 맑음", "weather clear"),
@@ -1254,12 +1525,14 @@ def run_gui():
 
         def _handle_server_line(self, line):
             # TPS 자동 조회 응답은 콘솔을 오염시키지 않게 숨김
-            tps_info = parse_tps(line)
-            if tps_info:
-                if tps_info[0] is not None:
-                    self.tps = tps_info[0]
-                if tps_info[1] is not None:
-                    self.tick_ms = tps_info[1]
+            # (neoforge tps는 차원별 줄 + 전체 줄이 함께 온다)
+            if is_tps_line(line):
+                tps_info = parse_tps(line)
+                if tps_info:
+                    if tps_info[0] is not None:
+                        self.tps = tps_info[0]
+                    if tps_info[1] is not None:
+                        self.tick_ms = tps_info[1]
                 if time.time() < self.suppress_tps_until:
                     return
             join = parse_join(line)
@@ -1470,10 +1743,58 @@ def run_gui():
                 self._show_progress(False)
                 self.busy = False
 
+        # ---------- KubeJS만 동기화 ----------
+        def on_sync_kubejs(self):
+            from tkinter import messagebox
+            if self.busy:
+                self.log("[KubeJS 동기화] 다른 작업이 진행 중입니다.",
+                         "warn")
+                return
+            if self.state in ("starting", "running"):
+                if not messagebox.askyesno(
+                        "KubeJS만 동기화",
+                        "서버가 실행 중입니다. kubejs 폴더만 교체합니다.\n"
+                        "스크립트 반영은 재시작 후가 확실합니다. "
+                        "계속할까요?"):
+                    return
+            self.collect_settings()
+            threading.Thread(target=self._sync_kubejs_worker,
+                             daemon=True).start()
+
+        def _sync_kubejs_worker(self):
+            self.busy = True
+            try:
+                self._show_progress(True)
+                result = sync_kubejs(
+                    self.cfg,
+                    log_cb=lambda m: self.log(m, "system"),
+                    progress_cb=lambda d, t, _s: self._set_progress(d, t))
+                lines = [f"KubeJS 동기화 완료 (모드팩 {result['version']})",
+                         f"파일 {result['copied']}개 적용",
+                         "",
+                         "mods/config는 건드리지 않았습니다.",
+                         "스크립트 반영은 서버 재시작 후가 확실합니다.",
+                         "(server_scripts는 /kubejs reload server로 "
+                         "일부 반영될 수 있지만, startup_scripts와 "
+                         "client_scripts는 재시작/클라이언트 업데이트가 "
+                         "필요합니다.)"]
+                from tkinter import messagebox
+                self._ui_call(lambda: messagebox.showinfo(
+                    "KubeJS 동기화 결과", "\n".join(lines)))
+            except Exception as e:
+                self.log(f"[KubeJS 동기화 실패] {e}", "error")
+                from tkinter import messagebox
+                self._ui_call(lambda: messagebox.showerror(
+                    "KubeJS 동기화 실패", str(e)))
+            finally:
+                self._show_progress(False)
+                self.busy = False
+
         # ---------- 자가 업데이트 ----------
         def on_check_update(self):
             if self.busy:
                 return
+            self.busy = True
             threading.Thread(target=self._update_check_worker,
                              daemon=True).start()
 
@@ -1565,7 +1886,7 @@ def run_gui():
                     and now - self.last_tps_poll >= poll:
                 self.last_tps_poll = now
                 self.suppress_tps_until = now + 5
-                self._write_stdin("forge tps")
+                self._write_stdin(TPS_COMMAND)
             # 자동 백업
             hours = float(self.cfg.get("auto_backup_hours", 0) or 0)
             if hours and not self.busy \
@@ -1666,6 +1987,7 @@ def run_gui():
                 lines.append(f"모드팩 버전: {self.cfg['last_pack_version']}")
             self.monitor_var.set("\n".join(lines))
 
+    cleanup_update_backup()
     root = tk.Tk()
     App(root)
     root.mainloop()
