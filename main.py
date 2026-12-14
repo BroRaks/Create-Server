@@ -32,7 +32,7 @@ import zipfile
 from datetime import datetime, timedelta
 
 APP_NAME = "Raks Create Server"
-APP_VERSION = "1.0.5"
+APP_VERSION = "1.0.6"
 UPDATE_REPO = "BroRaks/Create-Server"   # 자가 업데이트 확인 레포
 PACK_REPO = "BroRaks/Create"            # 모드팩(pack.zip) 레포
 ZIP_ASSET_NAME = "CreateServer.zip"     # onedir 배포 자산 (워크플로와 일치)
@@ -47,6 +47,14 @@ UPDATE_BACKUP_NAME = ".createserver-backup"
 # 근거: neoforge-21.1.268-universal.jar의 TPSCommand 클래스와
 # lang 키 commands.neoforge.tps.overall/dimension 확인 (2026-12-14).
 TPS_COMMAND = "neoforge tps"
+# NeoForge 업데이트: Minecraft 1.21.1용 NeoForge는 21.1.x 계열이다.
+# (21.11.x 같은 다른 마인크래프트 버전용과 섞이지 않게 접두사로 거른다)
+NEOFORGE_MC_VERSION = "1.21.1"
+NEOFORGE_VERSION_PREFIX = "21.1."
+NEOFORGE_MAVEN_API = ("https://maven.neoforged.net/api/maven/versions/"
+                      "releases/net%2Fneoforged%2Fneoforge")
+NEOFORGE_INSTALLER_URL = ("https://maven.neoforged.net/releases/net/"
+                          "neoforged/neoforge/{v}/neoforge-{v}-installer.jar")
 LOG_DIR_NAME = "logs"                   # exe 옆 콘솔 로그 저장 폴더
 LOG_KEEP_FILES = 30                     # 보관할 로그 파일 수
 # 크래시 자동 재시작 루프 방지: 이 시간 안에 이 횟수까지만 재시작
@@ -898,6 +906,193 @@ def fetch_pack_info():
             manifest = None
     return {"tag": tag, "release": rel, "manifest": manifest,
             "pack_asset": pack_asset}
+
+
+# ----------------------------------------------------------------------
+# NeoForge 버전 감지/업데이트
+# ----------------------------------------------------------------------
+def neoforge_version_key(version):
+    """'21.1.268' -> ((21,1,268), True). 베타 등은 안정판보다 낮게 본다.
+
+    비교 불가한 문자열이면 None.
+    """
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:-(.+))?$",
+                 (version or "").strip())
+    if not m:
+        return None
+    nums = tuple(int(x) for x in m.groups()[:3])
+    return nums, m.group(4) is None
+
+
+def latest_stable_neoforge(versions, prefix=NEOFORGE_VERSION_PREFIX):
+    """버전 목록에서 해당 마인크래프트 계열의 최신 안정판만 고른다."""
+    best = None
+    for v in versions or []:
+        if not isinstance(v, str) or not v.startswith(prefix):
+            continue
+        key = neoforge_version_key(v)
+        if key is None or not key[1]:   # -beta 등 사전 릴리스 제외
+            continue
+        if best is None or key > neoforge_version_key(best):
+            best = v
+    return best
+
+
+def fetch_latest_neoforge(timeout=15):
+    """NeoForge Maven API로 1.21.1용 최신 안정 버전 조회."""
+    req = urllib.request.Request(NEOFORGE_MAVEN_API, headers={
+        "Accept": "application/json",
+        "User-Agent": f"{APP_NAME}/{APP_VERSION}",
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    latest = latest_stable_neoforge(data.get("versions"))
+    if not latest:
+        raise RuntimeError("NeoForge 최신 버전을 찾지 못했습니다.")
+    return latest
+
+
+def pack_neoforge_version(manifest):
+    """모드팩 manifest.json에서 NeoForge 버전 추출 (없으면 None)."""
+    loader = (manifest or {}).get("loader") or {}
+    if loader.get("type") not in (None, "neoforge"):
+        return None
+    version = loader.get("version")
+    return version if neoforge_version_key(version) else None
+
+
+def detect_installed_neoforge(server_dir):
+    """서버 폴더에 설치된 NeoForge 버전 감지 (없으면 None).
+
+    libraries/net/neoforged/neoforge/<버전>/win_args.txt가 있으면 그
+    버전을, 없으면 같은 폴더의 버전 이름 폴더를 본다. 그것도 없으면
+    run.bat/run.sh 내용에서 버전 문자열을 찾는다. 여러 개면 가장 높은
+    버전을 현재 설치본으로 본다 (업데이트 후 옛 폴더가 남을 수 있음).
+    """
+    if not server_dir or not os.path.isdir(server_dir):
+        return None
+    found = []
+    base = os.path.join(server_dir, "libraries", "net", "neoforged",
+                        "neoforge")
+    if os.path.isdir(base):
+        for name in os.listdir(base):
+            if neoforge_version_key(name) is None:
+                continue
+            if not os.path.isdir(os.path.join(base, name)):
+                continue
+            # win_args.txt가 있는 폴더를 우선한다 (실제 실행에 쓰이는 것)
+            has_args = os.path.isfile(
+                os.path.join(base, name, "win_args.txt"))
+            found.append((has_args, neoforge_version_key(name), name))
+    if found:
+        found.sort()
+        return found[-1][2]
+    for fname in ("run.bat", "run.sh"):
+        path = os.path.join(server_dir, fname)
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8", errors="ignore") as f:
+                text = f.read()
+        except OSError:
+            continue
+        for m in re.finditer(
+                r"neoforge[/\\-](\d+\.\d+\.\d+(?:-[\w.]+)?)", text):
+            if neoforge_version_key(m.group(1)):
+                return m.group(1)
+    return None
+
+
+def _run_installer(cmd, cwd, log_cb):
+    """installer 실행, 출력을 줄 단위로 log_cb에 흘린다. 종료 코드 반환."""
+    creationflags = 0
+    if os.name == "nt":
+        # 콘솔 없는 부모가 java를 띄우면 검은 cmd 창이 따로 뜬다
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.Popen(
+        cmd, cwd=cwd, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+        errors="replace", creationflags=creationflags)
+    for line in proc.stdout:
+        line = line.rstrip("\r\n")
+        if line:
+            log_cb(line)
+    return proc.wait()
+
+
+def update_neoforge(cfg, target_version, log_cb, progress_cb=None,
+                    runner=None):
+    """installer jar를 받아 서버 폴더에 NeoForge를 설치/업데이트한다.
+
+    run.bat, run.sh, user_jvm_args.txt는 설치 전에 백업해 둔다.
+    user_jvm_args.txt(RAM 등 사용자 설정)는 설치기가 덮어썼으면 원래
+    내용으로 복원하고, run.bat은 새 버전을 가리키는 설치기 생성본을
+    쓰되 백업 경로를 로그로 알려준다.
+    """
+    server_dir = (cfg.get("server_dir") or "").strip()
+    if not server_dir or not os.path.isdir(server_dir):
+        raise ValueError("서버 폴더가 올바르지 않습니다. 설정에서 지정하세요.")
+    if neoforge_version_key(target_version) is None:
+        raise ValueError(f"NeoForge 버전이 올바르지 않습니다: "
+                         f"{target_version}")
+    java = (cfg.get("java_path") or "java").strip() or "java"
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    backups = {}
+    for fname in ("run.bat", "run.sh", "user_jvm_args.txt"):
+        src = os.path.join(server_dir, fname)
+        if os.path.isfile(src):
+            dest = os.path.join(server_dir, f"{fname}.bak-{stamp}")
+            shutil.copy2(src, dest)
+            backups[fname] = dest
+            log_cb(f"[NeoForge] {fname} 백업: {os.path.basename(dest)}")
+    installer = os.path.join(
+        server_dir, f"neoforge-{target_version}-installer.jar")
+    try:
+        log_cb(f"[NeoForge] {target_version} installer 다운로드 중...")
+        download_file(
+            NEOFORGE_INSTALLER_URL.format(v=target_version), installer,
+            progress_cb=(lambda d, t: progress_cb(d, t))
+            if progress_cb else None, timeout=120)
+        log_cb(f"[NeoForge] 설치 실행: {java} -jar "
+               f"{os.path.basename(installer)} --installServer")
+        run = runner or _run_installer
+        code = run([java, "-jar", installer,
+                    "--installServer", server_dir], server_dir, log_cb)
+        if code != 0:
+            raise RuntimeError(
+                f"NeoForge installer가 오류로 종료됐습니다 (exit {code}). "
+                "콘솔 로그를 확인하세요.")
+    finally:
+        try:
+            os.remove(installer)
+        except OSError:
+            pass
+        # installer 로그 파일도 서버 폴더에 남지 않게 정리
+        for extra in (installer + ".log",):
+            try:
+                os.remove(extra)
+            except OSError:
+                pass
+    # user_jvm_args.txt는 사용자 설정이라 덮어써졌으면 복원
+    user_args = os.path.join(server_dir, "user_jvm_args.txt")
+    backup = backups.get("user_jvm_args.txt")
+    if backup and os.path.isfile(backup):
+        with open(backup, "rb") as f:
+            original = f.read()
+        current = None
+        if os.path.isfile(user_args):
+            with open(user_args, "rb") as f:
+                current = f.read()
+        if current != original:
+            shutil.copy2(backup, user_args)
+            log_cb("[NeoForge] user_jvm_args.txt를 원래 설정으로 "
+                   "복원했습니다.")
+    installed = detect_installed_neoforge(server_dir)
+    if installed != target_version:
+        raise RuntimeError(
+            f"설치는 끝났지만 설치된 버전 확인에 실패했습니다 "
+            f"(감지: {installed or '없음'}, 목표: {target_version}).")
+    return {"version": installed, "backups": backups}
 
 
 def _extract_pack_entries(z, names, prefix, wanted_dirs):
@@ -1826,6 +2021,9 @@ def run_gui():
             self.backup_btn = ttk.Button(btns, text="지금 백업",
                                          command=self.on_backup)
             self.backup_btn.pack(side="right", padx=6)
+            self.neoforge_btn = ttk.Button(btns, text="NeoForge 업데이트",
+                                           command=self.on_neoforge_update)
+            self.neoforge_btn.pack(side="right", padx=6)
 
             self.progress = ttk.Progressbar(root, mode="determinate")
             self.progress.pack(fill="x", padx=10)
@@ -2002,6 +2200,15 @@ def run_gui():
             ttk.Button(tab, text="설정 저장", style="Accent.TButton",
                        command=self.on_save_settings).grid(
                            row=r + 4, column=1, sticky="w", pady=8)
+            ttk.Label(tab, text="설치된 NeoForge").grid(
+                row=r + 5, column=0, sticky="w", pady=2)
+            self.neoforge_var = tk.StringVar(value="확인 중...")
+            ttk.Label(tab, textvariable=self.neoforge_var).grid(
+                row=r + 5, column=1, sticky="w", pady=2, padx=6)
+            ttk.Button(tab, text="NeoForge 업데이트",
+                       command=self.on_neoforge_update).grid(
+                           row=r + 5, column=2, pady=2)
+            self._refresh_neoforge_label()
 
         def _browse(self, key, kind):
             from tkinter import filedialog
@@ -2045,6 +2252,15 @@ def run_gui():
             save_config(self.collect_settings())
             self.log("[설정] 저장했습니다.", "system")
             self.refresh_backup_list()
+            self._refresh_neoforge_label()
+
+        def _refresh_neoforge_label(self):
+            if not hasattr(self, "neoforge_var"):
+                return
+            server_dir = (self.cfg.get("server_dir") or "").strip()
+            version = detect_installed_neoforge(server_dir)
+            self.neoforge_var.set(
+                version or "감지 안 됨 (서버 폴더 확인)")
 
         # ---------- 로그/콘솔 ----------
         def log(self, text, tag="plain", to_file=True):
@@ -2671,6 +2887,146 @@ def run_gui():
                 from tkinter import messagebox
                 self._ui_call(lambda: messagebox.showerror(
                     "KubeJS 동기화 실패", str(e)))
+            finally:
+                self._show_progress(False)
+                self.busy = False
+
+        # ---------- NeoForge 업데이트 ----------
+        def on_neoforge_update(self):
+            from tkinter import messagebox
+            if self.busy:
+                self.log("[NeoForge] 다른 작업이 진행 중입니다.", "warn")
+                return
+            if self.state in ("starting", "running", "stopping"):
+                messagebox.showwarning(
+                    "NeoForge 업데이트",
+                    "서버가 실행 중입니다. NeoForge를 교체하려면\n"
+                    "서버를 먼저 중지하세요.")
+                return
+            self.collect_settings()
+            server_dir = (self.cfg.get("server_dir") or "").strip()
+            if not server_dir or not os.path.isdir(server_dir):
+                messagebox.showerror(
+                    "NeoForge 업데이트",
+                    "서버 폴더가 올바르지 않습니다. 설정에서 지정하세요.")
+                return
+            self._guard_orphans(
+                "NeoForge 업데이트",
+                lambda: threading.Thread(
+                    target=self._neoforge_update_worker,
+                    daemon=True).start())
+
+        def _ask_on_ui(self, fn):
+            """작업 스레드에서 messagebox를 띄우고 답을 기다린다."""
+            answer = {}
+            asked = threading.Event()
+
+            def _ask():
+                try:
+                    answer["value"] = fn()
+                finally:
+                    asked.set()
+
+            self._ui_call(_ask)
+            asked.wait()
+            return answer.get("value")
+
+        def _neoforge_update_worker(self):
+            from tkinter import messagebox
+            self.busy = True
+            try:
+                server_dir = (self.cfg.get("server_dir") or "").strip()
+                installed = detect_installed_neoforge(server_dir)
+                self.log("[NeoForge] 버전 확인 중... "
+                         f"(설치됨: {installed or '감지 안 됨'})",
+                         "system")
+                latest = pack_version = None
+                try:
+                    latest = fetch_latest_neoforge()
+                except Exception as e:
+                    self.log(f"[NeoForge] 최신 버전 조회 실패: {e}",
+                             "warn")
+                try:
+                    info = fetch_pack_info()
+                    pack_version = pack_neoforge_version(info["manifest"])
+                except Exception as e:
+                    self.log(f"[NeoForge] 모드팩 버전 조회 실패: {e}",
+                             "warn")
+                self.log(
+                    f"[NeoForge] 설치됨 {installed or '-'} · "
+                    f"모드팩 {pack_version or '-'} · "
+                    f"최신 {latest or '-'} (Minecraft "
+                    f"{NEOFORGE_MC_VERSION}용)", "system")
+                if latest is None and pack_version is None:
+                    raise RuntimeError(
+                        "NeoForge 버전을 조회하지 못했습니다. "
+                        "인터넷 연결을 확인하세요.")
+                if installed and installed == latest and (
+                        pack_version in (None, latest)):
+                    self._ui_call(lambda: messagebox.showinfo(
+                        "NeoForge 업데이트",
+                        f"이미 최신 버전입니다 ({installed})."))
+                    return
+                # 목표 버전 결정: 팩 버전과 최신이 다르면 사용자가 고른다
+                if pack_version and latest and pack_version != latest:
+                    choice = self._ask_on_ui(lambda: messagebox.askyesnocancel(
+                        "NeoForge 업데이트",
+                        f"설치된 버전: {installed or '감지 안 됨'}\n"
+                        f"모드팩이 쓰는 버전: {pack_version}\n"
+                        f"최신 버전: {latest}\n\n"
+                        "예 = 모드팩 버전으로 설치 (권장, 클라이언트와 일치)\n"
+                        "아니오 = 최신 버전으로 설치\n"
+                        "취소 = 중단\n\n"
+                        "모드팩 버전과 다르게 설치하면 클라이언트와 "
+                        "어긋나 접속이 안 될 수 있습니다."))
+                    if choice is None:
+                        return
+                    target = pack_version if choice else latest
+                else:
+                    target = pack_version or latest
+                    msg = (f"설치된 버전: {installed or '감지 안 됨'}\n"
+                           f"설치할 버전: {target}")
+                    if pack_version:
+                        msg += f"\n모드팩이 쓰는 버전: {pack_version}"
+                    if installed and neoforge_version_key(target) < \
+                            neoforge_version_key(installed):
+                        msg += ("\n\n현재보다 낮은 버전으로 내립니다. "
+                                "모드가 요구하는 버전보다 낮으면 서버가 "
+                                "안 켜질 수 있습니다.")
+                    msg += ("\n\nrun.bat과 user_jvm_args.txt는 백업해 두고, "
+                            "user_jvm_args.txt 설정은 그대로 유지합니다."
+                            "\n계속할까요?")
+                    if not self._ask_on_ui(
+                            lambda: messagebox.askyesno(
+                                "NeoForge 업데이트", msg)):
+                        return
+                if target == installed:
+                    self._ui_call(lambda: messagebox.showinfo(
+                        "NeoForge 업데이트",
+                        f"이미 {installed} 버전입니다."))
+                    return
+                self._show_progress(True)
+                result = update_neoforge(
+                    self.cfg, target,
+                    log_cb=lambda m: self.log(m, "system"),
+                    progress_cb=lambda d, t: self._set_progress(d, t))
+                self.log(f"[NeoForge] {result['version']} 설치 완료.",
+                         "system")
+                self._ui_call(self._refresh_neoforge_label)
+                lines = [f"NeoForge {result['version']} 설치 완료",
+                         "",
+                         "서버를 시작해 정상 기동하는지 확인하세요."]
+                if pack_version and result["version"] != pack_version:
+                    lines += ["",
+                              f"주의: 모드팩 버전({pack_version})과 "
+                              "다릅니다. 클라이언트와 어긋나 접속이 "
+                              "안 될 수 있습니다."]
+                self._ui_call(lambda: messagebox.showinfo(
+                    "NeoForge 업데이트", "\n".join(lines)))
+            except Exception as e:
+                self.log(f"[NeoForge 업데이트 실패] {e}", "error")
+                self._ui_call(lambda: messagebox.showerror(
+                    "NeoForge 업데이트 실패", str(e)))
             finally:
                 self._show_progress(False)
                 self.busy = False
