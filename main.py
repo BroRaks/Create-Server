@@ -32,7 +32,7 @@ import zipfile
 from datetime import datetime, timedelta
 
 APP_NAME = "Raks Create Server"
-APP_VERSION = "1.0.4"
+APP_VERSION = "1.0.5"
 UPDATE_REPO = "BroRaks/Create-Server"   # 자가 업데이트 확인 레포
 PACK_REPO = "BroRaks/Create"            # 모드팩(pack.zip) 레포
 ZIP_ASSET_NAME = "CreateServer.zip"     # onedir 배포 자산 (워크플로와 일치)
@@ -47,6 +47,11 @@ UPDATE_BACKUP_NAME = ".createserver-backup"
 # 근거: neoforge-21.1.268-universal.jar의 TPSCommand 클래스와
 # lang 키 commands.neoforge.tps.overall/dimension 확인 (2026-12-14).
 TPS_COMMAND = "neoforge tps"
+LOG_DIR_NAME = "logs"                   # exe 옆 콘솔 로그 저장 폴더
+LOG_KEEP_FILES = 30                     # 보관할 로그 파일 수
+# 크래시 자동 재시작 루프 방지: 이 시간 안에 이 횟수까지만 재시작
+CRASH_RESTART_LIMIT = 3
+CRASH_RESTART_WINDOW_SEC = 600
 
 try:
     import psutil
@@ -124,6 +129,279 @@ def save_config(cfg):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
     os.replace(tmp, CONFIG_PATH)
+
+
+# ----------------------------------------------------------------------
+# 고아 서버 프로세스 감지 / 파일 잠금 / 로그 파일 / 재시작 제한
+# ----------------------------------------------------------------------
+JAVA_PROCESS_NAMES = {"java", "javaw", "java.exe", "javaw.exe"}
+
+
+def _norm_path(path):
+    """경로 비교용 정규화 (대소문자/슬래시/끝 슬래시 통일)."""
+    if not path:
+        return ""
+    text = str(path).replace("\\", "/")
+    if not re.match(r"^[a-zA-Z]:/", text) and not text.startswith("/"):
+        text = os.path.abspath(text).replace("\\", "/")
+    return text.lower().rstrip("/")
+
+
+def cmdline_matches_server_dir(cmdline, server_dir):
+    """java 명령줄에 서버 폴더 경로가 들어 있는지.
+
+    win_args 방식은 상대경로(@libraries/...)만 써서 명령줄에 서버
+    폴더가 없을 수 있다. 그 경우는 프로세스 cwd로 판정한다.
+    """
+    target = _norm_path(server_dir)
+    if not target or not cmdline:
+        return False
+    if isinstance(cmdline, (list, tuple)):
+        joined = " ".join(str(x) for x in cmdline)
+    else:
+        joined = str(cmdline)
+    joined = joined.replace("\\", "/").lower()
+    return target in joined
+
+
+def _proc_info(proc):
+    """psutil Process(또는 테스트용 가짜 객체)에서 정보 dict 추출."""
+    info = getattr(proc, "info", None)
+    if isinstance(info, dict) and info:
+        return info
+    out = {}
+    for key in ("pid", "name", "cmdline", "cwd", "create_time"):
+        val = getattr(proc, key, None)
+        try:
+            out[key] = val() if callable(val) else val
+        except Exception:
+            out[key] = None
+    return out
+
+
+def find_orphan_server_processes(server_dir, exclude_pids=(),
+                                 process_iter=None):
+    """서버 폴더를 사용 중인 java 프로세스 목록.
+
+    앱이 강제 종료되면 자바 서버만 남아 모드 jar를 잠그고(동기화
+    WinError 32), 새 서버 시작도 월드 잠금으로 실패한다. java/javaw
+    프로세스 중 cwd가 서버 폴더이거나 명령줄에 서버 폴더 경로가
+    들어 있는 것을 찾는다. exclude_pids(앱이 직접 띄운 서버 트리)는
+    제외한다. 반환: [{pid, name, cmdline, cwd, create_time}, ...]
+    """
+    if not server_dir:
+        return []
+    exclude = {int(x) for x in exclude_pids if x}
+    target = _norm_path(server_dir)
+    if process_iter is None:
+        if not psutil:
+            return []
+        process_iter = psutil.process_iter(
+            ["pid", "name", "cmdline", "cwd", "create_time"])
+    found = []
+    for proc in process_iter:
+        try:
+            info = _proc_info(proc)
+        except Exception:
+            continue
+        pid = info.get("pid")
+        if not pid or int(pid) in exclude or int(pid) == os.getpid():
+            continue
+        name = (info.get("name") or "").lower()
+        if name not in JAVA_PROCESS_NAMES:
+            continue
+        cwd = info.get("cwd")
+        if _norm_path(cwd) == target or \
+                cmdline_matches_server_dir(info.get("cmdline"), server_dir):
+            found.append({"pid": int(pid), "name": info.get("name"),
+                          "cmdline": info.get("cmdline"), "cwd": cwd,
+                          "create_time": info.get("create_time")})
+    return found
+
+
+def kill_processes(pids, timeout=10):
+    """PID 목록(자식 포함) 강제 종료. 종료 확인된 PID 목록 반환."""
+    killed = []
+    if not psutil:
+        return killed
+    procs = []
+    for pid in pids:
+        try:
+            parent = psutil.Process(int(pid))
+            procs.extend(parent.children(recursive=True))
+            procs.append(parent)
+        except Exception:
+            pass
+    for proc in procs:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        _gone, alive = psutil.wait_procs(procs, timeout=timeout)
+    except Exception:
+        alive = []
+    alive_pids = {x.pid for x in alive}
+    return [int(pid) for pid in pids if int(pid) not in alive_pids]
+
+
+def world_session_lock_path(server_dir):
+    """server.properties의 level-name 기준 session.lock 경로."""
+    level = "world"
+    try:
+        with open(os.path.join(server_dir, "server.properties"),
+                  encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.strip().startswith("level-name="):
+                    level = line.strip().split("=", 1)[1].strip() or level
+    except OSError:
+        pass
+    return os.path.join(server_dir, level, "session.lock")
+
+
+def is_session_locked(server_dir):
+    """월드 session.lock이 실제로 잠겨 있는지 (보조 신호).
+
+    파일 존재만으로는 부족하다(서버 꺼져도 파일은 남는다). 잠금을
+    직접 걸어 보고 실패하면 다른 서버가 월드를 열고 있는 것이다.
+    """
+    path = world_session_lock_path(server_dir)
+    if not os.path.isfile(path):
+        return False
+    try:
+        f = open(path, "r+b")
+    except OSError:
+        return True
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+            try:
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                return True
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            try:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return True
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+        return False
+    finally:
+        f.close()
+
+
+class SyncLockedError(RuntimeError):
+    """동기화 중 파일이 잠겨 있어 중단한 경우 (WinError 32 등)."""
+
+    def __init__(self, path, original=None):
+        self.path = path
+        msg = (f"파일이 사용 중이라 동기화를 중단했습니다: {path}\n"
+               "서버(자바) 프로세스가 아직 실행 중일 가능성이 큽니다. "
+               "작업 관리자에서 java 프로세스를 종료한 뒤 다시 시도하세요. "
+               "(반쯤 적용된 상태는 롤백했습니다)")
+        super().__init__(msg)
+        self.original = original
+
+
+def _is_lock_error(exc):
+    if isinstance(exc, PermissionError):
+        return True
+    return getattr(exc, "winerror", None) in (32, 33) or \
+        getattr(exc, "errno", None) in (13, 32)
+
+
+def retry_file_op(fn, path, attempts=4, base_delay=0.5, sleep=time.sleep):
+    """파일 작업을 잠금 오류 시 몇 번 재시도. 끝내 실패하면
+    SyncLockedError로 바꿔 던진다."""
+    last = None
+    for i in range(attempts):
+        try:
+            return fn()
+        except OSError as e:
+            if not _is_lock_error(e):
+                raise
+            last = e
+            if i + 1 < attempts:
+                sleep(base_delay * (2 ** i))
+    raise SyncLockedError(path, last)
+
+
+def should_auto_restart(history, now, limit=CRASH_RESTART_LIMIT,
+                        window=CRASH_RESTART_WINDOW_SEC):
+    """크래시 재시작 루프 방지 판정.
+
+    history: 최근 자동 재시작 시각 목록. 반환: (허용 여부, 정리된 목록)
+    """
+    pruned = [t for t in history if now - t < window]
+    return len(pruned) < limit, pruned
+
+
+class ConsoleLogFile:
+    """exe 옆 logs 폴더에 실행마다 콘솔 전체를 파일로 저장.
+
+    서버 콘솔(TPS 조회 응답 포함)과 앱 메시지를 모두 기록해,
+    사용자가 파일 하나만 보내면 전체 에러를 볼 수 있게 한다.
+    """
+
+    def __init__(self, base_dir=None, keep=LOG_KEEP_FILES):
+        self.path = None
+        self._fh = None
+        self._lock = threading.Lock()
+        try:
+            log_dir = os.path.join(base_dir or app_dir(), LOG_DIR_NAME)
+            os.makedirs(log_dir, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            self.path = os.path.join(log_dir, f"console-{stamp}.log")
+            self._fh = open(self.path, "a", encoding="utf-8",
+                            buffering=1)
+            self._prune(log_dir, keep)
+        except OSError:
+            self.path = None
+            self._fh = None
+
+    def _prune(self, log_dir, keep):
+        try:
+            files = sorted(
+                (f for f in os.listdir(log_dir)
+                 if f.startswith("console-") and f.endswith(".log")),
+                reverse=True)
+            for old in files[keep:]:
+                try:
+                    os.remove(os.path.join(log_dir, old))
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    def write(self, text):
+        if not self._fh:
+            return
+        stamp = datetime.now().strftime("%H:%M:%S")
+        with self._lock:
+            try:
+                for line in str(text).splitlines() or [""]:
+                    self._fh.write(f"[{stamp}] {line}\n")
+            except (OSError, ValueError):
+                pass
+
+    def flush(self):
+        with self._lock:
+            try:
+                if self._fh:
+                    self._fh.flush()
+            except (OSError, ValueError):
+                pass
+
+    def close(self):
+        with self._lock:
+            try:
+                if self._fh:
+                    self._fh.close()
+            except Exception:
+                pass
+            self._fh = None
 
 
 # ----------------------------------------------------------------------
@@ -622,11 +900,136 @@ def fetch_pack_info():
             "pack_asset": pack_asset}
 
 
-def sync_pack(cfg, log_cb, progress_cb=None):
+def _extract_pack_entries(z, names, prefix, wanted_dirs):
+    """pack.zip에서 wanted_dirs 항목만 (zip이름, 상대경로) 목록으로."""
+    entries = []
+    for name in names:
+        if name.endswith("/"):
+            continue
+        rel = name[len(prefix):] if prefix else name
+        parts = rel.split("/")
+        if parts[0] not in wanted_dirs or ".." in parts:
+            continue
+        entries.append((name, rel))
+    return entries
+
+
+def _stage_entries(z, entries, staging, log_cb, progress_cb, total,
+                   mod_decider=None):
+    """항목을 스테이징 폴더에 풀어 둔다 (서버 폴더는 아직 안 건드림).
+
+    mod_decider(파일명, 스테이징경로) -> (action, reason) 이 있으면
+    mods jar 판정을 스테이징에서 끝낸다. 반환: (copied, disabled,
+    ambiguous)
     """
-    pack.zip을 받아 서버 폴더에 동기화.
-    반환: 결과 dict {version, disabled:[(파일,이유)], ambiguous:[...], copied:int}
+    copied = 0
+    disabled = []
+    ambiguous = []
+    for name, rel in entries:
+        dest = os.path.join(staging, rel)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with open(dest, "wb") as f:
+            f.write(z.read(name))
+        copied += 1
+        if mod_decider and rel.split("/")[0] == "mods" \
+                and rel.lower().endswith(".jar"):
+            action, reason = mod_decider(os.path.basename(rel), dest)
+            if action == "disable":
+                retry_file_op(lambda: os.rename(dest, dest + ".disabled"),
+                              dest)
+                disabled.append((os.path.basename(rel), reason))
+                log_cb(f"[동기화] 비활성화: {os.path.basename(rel)}"
+                       f" — {reason}")
+            elif action == "ambiguous":
+                ambiguous.append((os.path.basename(rel), reason))
+                log_cb(f"[동기화] 애매(그대로 둠): "
+                       f"{os.path.basename(rel)} — {reason}")
+        if progress_cb and total:
+            progress_cb(copied, total, "동기화")
+    return copied, disabled, ambiguous
+
+
+def _apply_staged(server_dir, staging, replace_dirs, overlay_dirs,
+                  keep_backup, log_cb, label):
+    """스테이징 내용을 서버 폴더에 적용. 실패 시 저널로 롤백.
+
+    replace_dirs(mods/kubejs): 폴더 통째 교체. 기존 폴더는 백업
+    이름으로 옮기고, keep_backup이면 성공 후에도 남긴다.
+    overlay_dirs(config 등): 파일 단위 덮어쓰기. 서버에만 있는
+    파일은 지우지 않고, 덮어쓴 원본은 롤백용으로 보관했다가
+    성공하면 버린다.
+    파일 잠금(WinError 32)은 retry_file_op가 재시도하고, 끝내
+    실패하면 SyncLockedError + 전체 롤백으로 반쯤 적용된 상태를
+    남기지 않는다.
     """
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    journal = []   # 롤백 동작 목록 (역순 실행)
+    kept_backups = []
+
+    def _rollback():
+        for undo in reversed(journal):
+            try:
+                undo()
+            except Exception as e:
+                log_cb(f"[{label}] 롤백 중 오류(수동 확인 필요): {e}")
+
+    try:
+        for d in replace_dirs:
+            staged = os.path.join(staging, d)
+            if not os.path.isdir(staged):
+                continue
+            dest = os.path.join(server_dir, d)
+            backup = None
+            if os.path.isdir(dest) and os.listdir(dest):
+                backup = os.path.join(server_dir, f"_{d}_backup_{stamp}")
+                retry_file_op(lambda: shutil.move(dest, backup), dest)
+                journal.append(
+                    lambda b=backup, t=dest: shutil.move(b, t))
+            elif os.path.isdir(dest):
+                retry_file_op(lambda: os.rmdir(dest), dest)
+                journal.append(lambda t=dest: os.makedirs(t, exist_ok=True))
+            retry_file_op(lambda: shutil.move(staged, dest), dest)
+            journal.append(
+                lambda t=dest: shutil.rmtree(t, ignore_errors=True))
+            if backup:
+                if keep_backup:
+                    kept_backups.append(backup)
+                    log_cb(f"[{label}] 기존 {d}를 "
+                           f"{os.path.basename(backup)} 로 백업했습니다.")
+        for d in overlay_dirs:
+            staged = os.path.join(staging, d)
+            if not os.path.isdir(staged):
+                continue
+            for root, _dirs, files in os.walk(staged):
+                for fname in files:
+                    src = os.path.join(root, fname)
+                    rel = os.path.relpath(src, staging)
+                    dest = os.path.join(server_dir, rel)
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    if os.path.isfile(dest):
+                        saved = src + ".orig"
+                        shutil.copy2(dest, saved)
+                        journal.append(
+                            lambda sv=saved, t=dest: shutil.copy2(sv, t))
+                    else:
+                        journal.append(
+                            lambda t=dest: os.path.isfile(t)
+                            and os.remove(t))
+                    retry_file_op(lambda: shutil.copy2(src, dest), dest)
+    except BaseException:
+        _rollback()
+        raise
+    # 성공: 백업 유지 옵션이 꺼진 폴더 백업만 정리
+    if not keep_backup:
+        for d in replace_dirs:
+            backup = os.path.join(server_dir, f"_{d}_backup_{stamp}")
+            if os.path.isdir(backup):
+                shutil.rmtree(backup, ignore_errors=True)
+    return kept_backups
+
+
+def _download_pack_zip(cfg, log_cb, progress_cb, label):
+    """최신 pack.zip 다운로드. (버전, 임시 zip 경로) 반환."""
     server_dir = cfg.get("server_dir", "").strip()
     if not server_dir or not os.path.isdir(server_dir):
         raise ValueError("서버 폴더가 올바르지 않습니다.")
@@ -634,19 +1037,33 @@ def sync_pack(cfg, log_cb, progress_cb=None):
     if not info["pack_asset"]:
         raise ValueError("최신 릴리스에 pack.zip이 없습니다.")
     version = (info["manifest"] or {}).get("version") or info["tag"]
-    log_cb(f"[동기화] 모드팩 버전 {version} 다운로드 중...")
+    log_cb(f"[{label}] 모드팩 버전 {version} 다운로드 중...")
     tmp_zip = os.path.join(app_dir(), "_pack_download.zip")
     download_file(info["pack_asset"]["browser_download_url"], tmp_zip,
                   progress_cb=lambda d, t: progress_cb and progress_cb(
                       d, t, "다운로드"))
+    return version, tmp_zip
+
+
+def sync_pack(cfg, log_cb, progress_cb=None):
+    """
+    pack.zip을 받아 서버 폴더에 동기화.
+    스테이징에 먼저 풀고 교체하므로, 파일 잠금 등으로 실패해도
+    반쯤 적용된 상태가 남지 않는다 (저널 롤백).
+    반환: 결과 dict {version, disabled:[(파일,이유)], ambiguous:[...], copied:int}
+    """
+    server_dir = cfg.get("server_dir", "").strip()
+    version, tmp_zip = _download_pack_zip(cfg, log_cb, progress_cb, "동기화")
     result = {"version": version, "disabled": [], "ambiguous": [],
               "copied": 0, "skipped_dirs": []}
     manual_exclude = cfg.get("sync_exclude_patterns") or []
     force_include = cfg.get("force_include_patterns") or []
+    staging = os.path.join(
+        server_dir,
+        "_sync_staging_" + datetime.now().strftime("%Y%m%d-%H%M%S"))
     try:
         with zipfile.ZipFile(tmp_zip) as z:
             names = z.namelist()
-            # pack.zip 내부 구조: mods/..., config/... (pack/ 접두사가 있으면 제거)
             prefix = ""
             if names and all(n.startswith("pack/") for n in names
                              if not n.endswith("/")):
@@ -656,62 +1073,27 @@ def sync_pack(cfg, log_cb, progress_cb=None):
             for d in SYNC_DIRS:
                 if d not in present_dirs:
                     result["skipped_dirs"].append(d)
-            # mods 교체 전 백업
-            mods_dir = os.path.join(server_dir, "mods")
-            if "mods" in present_dirs and os.path.isdir(mods_dir) \
-                    and os.listdir(mods_dir):
-                if cfg.get("sync_backup_old_mods", True):
-                    bak = os.path.join(
-                        server_dir,
-                        "_mods_backup_" + datetime.now().strftime("%Y%m%d-%H%M%S"))
-                    shutil.move(mods_dir, bak)
-                    log_cb(f"[동기화] 기존 mods를 {os.path.basename(bak)}"
-                           " 로 백업했습니다.")
-                else:
-                    shutil.rmtree(mods_dir)
-            total = len([n for n in names if not n.endswith("/")])
-            done = 0
-            for name in names:
-                if name.endswith("/"):
-                    continue
-                rel = name[len(prefix):] if prefix else name
-                top = rel.split("/")[0]
-                if top not in SYNC_DIRS:
-                    continue
-                dest = os.path.join(server_dir, rel)
-                os.makedirs(os.path.dirname(dest), exist_ok=True)
-                data = z.read(name)
-                if top == "mods" and rel.lower().endswith(".jar"):
-                    # 임시로 써서 메타데이터 판정
-                    with open(dest, "wb") as f:
-                        f.write(data)
-                    jar_info = inspect_jar(dest)
-                    action, reason = decide_mod(
-                        os.path.basename(rel), jar_info,
-                        manual_exclude, force_include)
-                    if action == "disable":
-                        disabled = dest + ".disabled"
-                        if os.path.exists(disabled):
-                            os.remove(disabled)
-                        os.rename(dest, disabled)
-                        result["disabled"].append(
-                            (os.path.basename(rel), reason))
-                        log_cb(f"[동기화] 비활성화: {os.path.basename(rel)}"
-                               f" — {reason}")
-                    elif action == "ambiguous":
-                        result["ambiguous"].append(
-                            (os.path.basename(rel), reason))
-                        log_cb(f"[동기화] 애매(그대로 둠): "
-                               f"{os.path.basename(rel)} — {reason}")
-                    result["copied"] += 1
-                else:
-                    with open(dest, "wb") as f:
-                        f.write(data)
-                    result["copied"] += 1
-                done += 1
-                if progress_cb and total:
-                    progress_cb(done, total, "동기화")
+            entries = _extract_pack_entries(z, names, prefix, SYNC_DIRS)
+
+            def _decide(filename, staged_path):
+                return decide_mod(filename, inspect_jar(staged_path),
+                                  manual_exclude, force_include)
+
+            copied, disabled, ambiguous = _stage_entries(
+                z, entries, staging, log_cb, progress_cb, len(entries),
+                mod_decider=_decide)
+            result.update(copied=copied, disabled=disabled,
+                          ambiguous=ambiguous)
+        _apply_staged(
+            server_dir, staging,
+            replace_dirs=[d for d in ("mods", "kubejs")
+                          if d in present_dirs],
+            overlay_dirs=[d for d in ("config", "defaultconfigs")
+                          if d in present_dirs],
+            keep_backup=bool(cfg.get("sync_backup_old_mods", True)),
+            log_cb=log_cb, label="동기화")
     finally:
+        shutil.rmtree(staging, ignore_errors=True)
         try:
             os.remove(tmp_zip)
         except OSError:
@@ -726,23 +1108,15 @@ def sync_kubejs(cfg, log_cb, progress_cb=None):
     """
     pack.zip을 받아 kubejs 폴더만 서버 폴더에 동기화.
     mods/config는 건드리지 않고 모드 비활성화 판정도 하지 않는다.
-    기존 kubejs는 교체 방식(삭제된 스크립트가 남지 않게)이며,
-    백업 옵션이 켜져 있으면 _kubejs_backup_<시각>으로 옮겨 둔다.
+    스테이징 교체 + 롤백이라 실패해도 기존 kubejs가 온전하다.
     반환: 결과 dict {version, copied:int}
     """
     server_dir = cfg.get("server_dir", "").strip()
-    if not server_dir or not os.path.isdir(server_dir):
-        raise ValueError("서버 폴더가 올바르지 않습니다.")
-    info = fetch_pack_info()
-    if not info["pack_asset"]:
-        raise ValueError("최신 릴리스에 pack.zip이 없습니다.")
-    version = (info["manifest"] or {}).get("version") or info["tag"]
-    log_cb(f"[KubeJS 동기화] 모드팩 버전 {version} 다운로드 중...")
-    tmp_zip = os.path.join(app_dir(), "_pack_download.zip")
-    download_file(info["pack_asset"]["browser_download_url"], tmp_zip,
-                  progress_cb=lambda d, t: progress_cb and progress_cb(
-                      d, t, "다운로드"))
-    copied = 0
+    version, tmp_zip = _download_pack_zip(
+        cfg, log_cb, progress_cb, "KubeJS 동기화")
+    staging = os.path.join(
+        server_dir,
+        "_sync_staging_" + datetime.now().strftime("%Y%m%d-%H%M%S"))
     try:
         with zipfile.ZipFile(tmp_zip) as z:
             names = z.namelist()
@@ -750,41 +1124,17 @@ def sync_kubejs(cfg, log_cb, progress_cb=None):
             if names and all(n.startswith("pack/") for n in names
                              if not n.endswith("/")):
                 prefix = "pack/"
-            entries = []
-            for name in names:
-                if name.endswith("/"):
-                    continue
-                rel = name[len(prefix):] if prefix else name
-                if rel.split("/")[0] != "kubejs":
-                    continue
-                if ".." in rel.split("/"):
-                    continue
-                entries.append((name, rel))
+            entries = _extract_pack_entries(z, names, prefix, ["kubejs"])
             if not entries:
                 raise ValueError("pack.zip에 kubejs 폴더가 없습니다.")
-            # 기존 kubejs 교체 (백업 옵션 존중)
-            kubejs_dir = os.path.join(server_dir, "kubejs")
-            if os.path.isdir(kubejs_dir) and os.listdir(kubejs_dir):
-                if cfg.get("sync_backup_old_mods", True):
-                    bak = os.path.join(
-                        server_dir,
-                        "_kubejs_backup_"
-                        + datetime.now().strftime("%Y%m%d-%H%M%S"))
-                    shutil.move(kubejs_dir, bak)
-                    log_cb(f"[KubeJS 동기화] 기존 kubejs를 "
-                           f"{os.path.basename(bak)} 로 백업했습니다.")
-                else:
-                    shutil.rmtree(kubejs_dir)
-            total = len(entries)
-            for name, rel in entries:
-                dest = os.path.join(server_dir, rel)
-                os.makedirs(os.path.dirname(dest), exist_ok=True)
-                with open(dest, "wb") as f:
-                    f.write(z.read(name))
-                copied += 1
-                if progress_cb and total:
-                    progress_cb(copied, total, "KubeJS 동기화")
+            copied, _d, _a = _stage_entries(
+                z, entries, staging, log_cb, progress_cb, len(entries))
+        _apply_staged(
+            server_dir, staging, replace_dirs=["kubejs"], overlay_dirs=[],
+            keep_backup=bool(cfg.get("sync_backup_old_mods", True)),
+            log_cb=log_cb, label="KubeJS 동기화")
     finally:
+        shutil.rmtree(staging, ignore_errors=True)
         try:
             os.remove(tmp_zip)
         except OSError:
@@ -1376,6 +1726,8 @@ def run_gui():
             self.last_tps_poll = 0
             self.last_sched_warn_date = None
             self.busy = False           # 백업/동기화/업데이트 작업 중
+            self.crash_restart_history = []   # 크래시 자동 재시작 시각들
+            self.log_file = ConsoleLogFile()
             self._build_ui()
             threading.Thread(target=self._monitor_worker,
                              daemon=True).start()
@@ -1384,6 +1736,10 @@ def run_gui():
             self.log(f"{APP_NAME} v{APP_VERSION} 준비 완료. "
                      "설정 탭에서 서버 폴더를 지정하고 [서버 시작]을 누르세요.",
                      "info")
+            if self.log_file.path:
+                self.log(f"[로그] 콘솔 전체를 {self.log_file.path} 에 "
+                         "기록합니다. 오류가 나면 이 파일을 보내주세요.",
+                         "system")
             if not getattr(sys, "frozen", False):
                 self.log("개발 모드: 자가 업데이트는 릴리스 배포본에서만 동작합니다.",
                          "warn")
@@ -1520,6 +1876,15 @@ def run_gui():
                 ttk.Button(quick, text=label,
                            command=lambda c=cmd: self._quick(c)).pack(
                                side="left", padx=3)
+            # 로그 공유용 버튼 (오른쪽 정렬). 콘솔 위젯은 오래된 줄이
+            # 잘려 나가므로, 자동 저장 로그 파일 전체를 기준으로 한다.
+            ttk.Button(quick, text="로그 폴더 열기",
+                       command=self.on_open_log_dir).pack(side="right",
+                                                           padx=3)
+            ttk.Button(quick, text="로그 저장",
+                       command=self.on_save_log).pack(side="right", padx=3)
+            ttk.Button(quick, text="로그 복사",
+                       command=self.on_copy_log).pack(side="right", padx=3)
 
         def _build_monitor_tab(self, nb):
             import tkinter as tk
@@ -1682,7 +2047,9 @@ def run_gui():
             self.refresh_backup_list()
 
         # ---------- 로그/콘솔 ----------
-        def log(self, text, tag="plain"):
+        def log(self, text, tag="plain", to_file=True):
+            if to_file:
+                self.log_file.write(text)
             self.log_queue.put((text, tag))
 
         def _ui_call(self, fn):
@@ -1728,6 +2095,66 @@ def run_gui():
                 self.cmd_entry.focus_set()
             else:
                 self.send_command(cmd)
+
+        def _full_log_text(self):
+            """복사/저장용 로그 전체. 자동 저장 파일이 있으면 그쪽이
+            완전하다(콘솔 위젯은 오래된 줄이 잘리고 숨긴 줄도 빠짐).
+            파일이 없으면 콘솔 위젯 내용으로 대체한다."""
+            path = getattr(self.log_file, "path", None)
+            if path and os.path.isfile(path):
+                self.log_file.flush()
+                try:
+                    with open(path, encoding="utf-8",
+                              errors="replace") as fh:
+                        return fh.read()
+                except OSError:
+                    pass
+            return self.console.get("1.0", "end-1c")
+
+        def on_copy_log(self):
+            text = self._full_log_text()
+            if not text.strip():
+                self.log("[로그] 복사할 로그가 아직 없습니다.", "warn")
+                return
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            self.root.update()  # 클립보드 반영 확정
+            self.log(f"[로그] 전체 로그 {len(text.splitlines())}줄을 "
+                     "클립보드에 복사했습니다.", "system")
+
+        def on_save_log(self):
+            from tkinter import filedialog
+            text = self._full_log_text()
+            if not text.strip():
+                self.log("[로그] 저장할 로그가 아직 없습니다.", "warn")
+                return
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            dest = filedialog.asksaveasfilename(
+                title="로그 저장",
+                defaultextension=".txt",
+                initialfile=f"console-{stamp}.txt",
+                filetypes=[("텍스트 파일", "*.txt"),
+                           ("로그 파일", "*.log"),
+                           ("모든 파일", "*.*")])
+            if not dest:
+                return
+            try:
+                with open(dest, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+            except OSError as exc:
+                self.log(f"[로그] 저장 실패: {exc}", "error")
+                return
+            self.log(f"[로그] {dest} 에 저장했습니다.", "system")
+
+        def on_open_log_dir(self):
+            path = getattr(self.log_file, "path", None)
+            log_dir = (os.path.dirname(path) if path
+                       else os.path.join(app_dir(), LOG_DIR_NAME))
+            try:
+                os.makedirs(log_dir, exist_ok=True)
+                os.startfile(log_dir)  # Windows
+            except Exception:
+                self.log(f"[로그] 로그 폴더: {log_dir}", "system")
 
         def _hist_move(self, delta):
             if not self.cmd_history:
@@ -1805,7 +2232,102 @@ def run_gui():
             self.kill_btn.configure(
                 state="normal" if running else "disabled")
 
-        def on_start(self):
+        def _own_server_pids(self):
+            """앱이 직접 띄운 서버 프로세스 트리 PID (감지 제외용)."""
+            pids = []
+            proc = self.proc
+            if proc is not None and proc.poll() is None:
+                pids.append(proc.pid)
+                if psutil:
+                    try:
+                        pids += [c.pid for c in psutil.Process(
+                            proc.pid).children(recursive=True)]
+                    except Exception:
+                        pass
+            return pids
+
+        def _guard_orphans(self, action_label, proceed, prompt=True):
+            """서버 폴더를 쓰는 고아 자바 프로세스가 있으면 처리 후 진행.
+
+            스캔은 작업 스레드에서 하고, 확인창은 UI 스레드에서 띄운다.
+            prompt=False(자동 재시작)면 묻지 않고 중단한다.
+            """
+            server_dir = (self.cfg.get("server_dir") or "").strip()
+            own_running = bool(self.proc and self.proc.poll() is None)
+            if not server_dir or not os.path.isdir(server_dir):
+                proceed()
+                return
+
+            def _scan():
+                orphans = find_orphan_server_processes(
+                    server_dir, exclude_pids=self._own_server_pids())
+                locked = (not own_running
+                          and is_session_locked(server_dir))
+                if not orphans and not locked:
+                    self._ui_call(proceed)
+                    return
+                if not prompt:
+                    pids = ", ".join(str(o["pid"]) for o in orphans)
+                    self.log(
+                        f"[서버] {action_label} 중단: 서버 폴더를 사용 중인 "
+                        f"자바 프로세스가 있습니다 (PID {pids or '확인 불가'}). "
+                        "이미 서버가 실행 중인 것 같아요. 작업 관리자에서 "
+                        "종료한 뒤 다시 시도하세요.", "error")
+                    return
+
+                def _ask():
+                    from tkinter import messagebox
+                    if orphans:
+                        pids = ", ".join(str(o["pid"]) for o in orphans)
+                        msg = (f"이미 서버가 실행 중인 것 같아요 "
+                               f"(자바 프로세스 PID {pids}).\n"
+                               "이전에 프로그램이 강제 종료되면서 서버만 "
+                               "남았을 수 있습니다.\n\n"
+                               f"그 프로세스를 종료하고 {action_label}을(를) "
+                               "계속할까요?\n"
+                               "(아니오를 누르면 중단합니다. 월드 저장 없이 "
+                               "종료되니, 접속 중인 플레이어가 있으면 "
+                               "주의하세요)")
+                        if not messagebox.askyesno("서버 중복 실행 감지",
+                                                   msg):
+                            self.log(f"[서버] {action_label} 취소: 기존 "
+                                     "자바 프로세스가 남아 있습니다.",
+                                     "warn")
+                            return
+
+                        def _kill_then():
+                            killed = kill_processes(
+                                [o["pid"] for o in orphans])
+                            self.log(f"[서버] 기존 자바 프로세스 종료: "
+                                     f"{killed}", "system")
+                            time.sleep(1)   # 파일 잠금 해제 대기
+                            self._ui_call(proceed)
+
+                        threading.Thread(target=_kill_then,
+                                         daemon=True).start()
+                    else:
+                        msg = ("월드 잠금(session.lock)이 걸려 있어 다른 "
+                               "서버가 실행 중인 것 같습니다.\n"
+                               f"그래도 {action_label}을(를) 계속할까요?")
+                        if messagebox.askyesno("서버 중복 실행 감지", msg):
+                            proceed()
+                        else:
+                            self.log(f"[서버] {action_label} 취소: 월드 "
+                                     "잠금이 걸려 있습니다.", "warn")
+
+                self._ui_call(_ask)
+
+            threading.Thread(target=_scan, daemon=True).start()
+
+        def on_start(self, auto=False):
+            if not auto:
+                # 수동 시작: 고아 서버가 있으면 묻고 정리한 뒤 시작.
+                # 사용자가 직접 개입했으므로 크래시 재시작 이력도 초기화.
+                self.crash_restart_history = []
+                self.collect_settings()
+                self._guard_orphans(
+                    "서버 시작", lambda: self.on_start(auto=True))
+                return
             self.pending_restart_at = None
             cfg = self.collect_settings()
             save_config(cfg)
@@ -1856,11 +2378,12 @@ def run_gui():
             except Exception:
                 pass
             code = proc.wait()
-            self.log_queue.put((f"[서버] 프로세스 종료 (exit code {code})",
-                                "system"))
+            self.log(f"[서버] 프로세스 종료 (exit code {code})", "system")
             self._ui_call(lambda: self._on_process_exit(code))
 
         def _handle_server_line(self, line):
+            # 파일 로그에는 숨김 줄(TPS 조회 응답)까지 전부 남긴다
+            self.log_file.write(line)
             # TPS 자동 조회 응답은 콘솔을 오염시키지 않게 숨김
             # (neoforge tps는 차원별 줄 + 전체 줄이 함께 온다)
             if is_tps_line(line):
@@ -1887,7 +2410,7 @@ def run_gui():
             if RE_DONE.search(line) and self.state == "starting":
                 self._ui_call(lambda: self._set_state("running"))
                 self.log("[서버] 시작 완료!", "system")
-            self.log(line, classify_line(line))
+            self.log(line, classify_line(line), to_file=False)
 
         def _on_process_exit(self, code):
             was_stopping = self.state == "stopping"
@@ -1901,6 +2424,26 @@ def run_gui():
             if was_stopping:
                 return
             if self.cfg.get("auto_restart_crash"):
+                allowed, history = should_auto_restart(
+                    self.crash_restart_history, time.time())
+                self.crash_restart_history = history
+                if not allowed:
+                    self.log(
+                        f"[서버] {CRASH_RESTART_WINDOW_SEC // 60}분 안에 "
+                        f"{CRASH_RESTART_LIMIT}번 자동 재시작했는데 계속 "
+                        "종료되어 자동 재시작을 중단합니다. 콘솔의 에러를 "
+                        "확인하고 고친 뒤 [서버 시작]을 눌러주세요."
+                        + (f" 전체 로그: {self.log_file.path}"
+                           if self.log_file.path else ""), "error")
+                    from tkinter import messagebox
+                    messagebox.showerror(
+                        "자동 재시작 중단",
+                        "서버가 반복해서 종료되어 자동 재시작을 "
+                        "중단했습니다.\n콘솔 에러를 확인해주세요."
+                        + (f"\n전체 로그 파일:\n{self.log_file.path}"
+                           if self.log_file.path else ""))
+                    return
+                self.crash_restart_history.append(time.time())
                 delay = int(self.cfg.get("auto_restart_delay_sec", 10))
                 self.log(f"[서버] 비정상 종료 감지. {delay}초 뒤 자동 재시작"
                          "합니다. (취소하려면 [서버 시작]을 누르세요)", "warn")
@@ -2044,7 +2587,10 @@ def run_gui():
                         "서버가 불안정해질 수 있습니다. 계속할까요?"):
                     return
             self.collect_settings()
-            threading.Thread(target=self._sync_worker, daemon=True).start()
+            self._guard_orphans(
+                "모드팩 동기화",
+                lambda: threading.Thread(target=self._sync_worker,
+                                         daemon=True).start())
 
         def _sync_worker(self):
             self.busy = True
@@ -2095,8 +2641,10 @@ def run_gui():
                         "계속할까요?"):
                     return
             self.collect_settings()
-            threading.Thread(target=self._sync_kubejs_worker,
-                             daemon=True).start()
+            self._guard_orphans(
+                "KubeJS 동기화",
+                lambda: threading.Thread(
+                    target=self._sync_kubejs_worker, daemon=True).start())
 
         def _sync_kubejs_worker(self):
             self.busy = True
@@ -2221,7 +2769,13 @@ def run_gui():
                 if not self.proc or self.proc.poll() is not None:
                     self.pending_restart_at = None
                     self.log(f"[서버] {self.restart_reason} 실행", "system")
-                    self.on_start()
+                    if self.restart_reason == "크래시 자동 재시작":
+                        self._guard_orphans(
+                            "자동 재시작",
+                            lambda: self.on_start(auto=True),
+                            prompt=False)
+                    else:
+                        self.on_start(auto=True)
                 elif now > self.pending_restart_at + 60:
                     self.pending_restart_at = None
                     self.log("[서버] 종료가 늦어 재시작 예약을 취소했습니다.",
