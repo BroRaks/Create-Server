@@ -5,9 +5,17 @@ Minecraft 1.21.1 / NeoForge 모드팩 서버를 관리하는 Windows GUI 프로�
 
 ## 다운로드 / 실행
 
-1. [Releases](../../releases)에서 `CreateServer.exe`를 받습니다.
-2. 서버 폴더 근처(또는 아무 폴더)에 두고 실행합니다. 설정은 exe 옆 `config.json`에 저장됩니다.
+1. [Releases](../../releases)에서 `CreateServer.zip`을 받습니다.
+2. 원하는 폴더에 압축을 풀고 그 안의 `CreateServer.exe`를 실행합니다.
+   `exe`와 `_internal` 폴더는 한 세트라서, exe만 따로 옮기면 실행되지 않습니다.
+   설정은 exe 옆 `config.json`에 저장됩니다.
 3. **설정** 탭에서 서버 폴더를 지정하고 저장한 뒤 **서버 시작**을 누릅니다.
+
+> v1.0.3 이하(onefile exe)를 쓰던 경우: **업데이트 확인** 버튼으로 v1.0.4까지
+> 올린 뒤, 다시 켜지면 **업데이트 확인**을 한 번 더 눌러 폴더형(onedir)으로
+> 전환하세요. 전환하면 업데이트 후 `Failed to load Python DLL` 오류가 사라지고
+> `config.json` 설정은 그대로 유지됩니다. 직접 설치하려면 zip을 새 폴더에 풀고
+> 기존 `config.json`을 그 폴더로 복사하면 됩니다.
 
 Java 21이 필요합니다 (서버 실행용). 프로그램 자체는 별도 설치가 없습니다.
 
@@ -25,7 +33,7 @@ Java 21이 필요합니다 (서버 실행용). 프로그램 자체는 별도 설
 
 ### 모니터링
 - 접속 플레이어 목록 (로그의 입장/퇴장 + `list` 응답 파싱)
-- TPS 주기 조회 (`forge tps` 응답 파싱, 자동 조회 응답은 콘솔에 표시하지 않음)
+- TPS 주기 조회 (`neoforge tps` 응답 파싱, 자동 조회 응답은 콘솔에 표시하지 않음)
 - 서버 프로세스 RAM/CPU, 시스템 RAM (psutil)
 
 ### 백업
@@ -68,8 +76,10 @@ Java 21이 필요합니다 (서버 실행용). 프로그램 자체는 별도 설
 
 ### 자가 업데이트
 - 헤더의 **업데이트 확인** 버튼으로 이 레포의 최신 릴리스를 확인합니다.
-- 새 버전이 있으면 `CreateServer.exe`를 내려받아, 프로그램을 종료한 뒤
-  교체하고 다시 실행합니다. 서버 실행 중이면 먼저 경고합니다.
+- 새 버전이 있으면 `CreateServer.zip`(폴더형 배포본)을 내려받아 검증한 뒤,
+  프로그램을 종료하고 `CreateServer.exe`와 `_internal` 폴더만 교체해 다시
+  실행합니다. `config.json` 등 설정 파일은 건드리지 않습니다.
+  교체에 실패하면 이전 버전으로 자동 복원합니다. 서버 실행 중이면 먼저 경고합니다.
 - 개발 모드(`python main.py`)에서는 동작하지 않습니다.
 
 ## 개발
@@ -79,7 +89,8 @@ pip install -r requirements.txt
 python main.py
 ```
 
-릴리스: `v1.0.0` 같은 태그를 푸시하면 GitHub Actions가
-PyInstaller로 `CreateServer.exe`를 빌드해 릴리스에 올립니다.
+릴리스: `v1.0.4` 같은 태그를 푸시하면 GitHub Actions가
+PyInstaller onedir 빌드를 `CreateServer.zip`으로 묶어 릴리스에 올립니다.
+(v1.0.4 릴리스에만 구버전 업데이트용 onefile `CreateServer.exe`도 함께 올립니다.)
 버전을 올릴 때는 `main.py`의 `APP_VERSION`도 함께 올려주세요
 (자가 업데이트 비교에 쓰입니다).
