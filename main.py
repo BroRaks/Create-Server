@@ -9,7 +9,11 @@ Minecraft 1.21.1 / NeoForge 모드팩 서버를 관리하는 GUI 프로그램.
 - BroRaks/Create 모드팩(pack.zip) 동기화
 - BroRaks/Create-Server 릴리스 기반 자가 업데이트
 
-실행: python main.py   (배포본은 PyInstaller로 빌드된 CreateServer.exe)
+실행: python main.py
+배포본은 PyInstaller onedir 빌드(CreateServer.exe + _internal 폴더)를
+CreateServer.zip으로 묶어 릴리스한다. onefile은 실행할 때마다 임시
+폴더(_MEI)에 풀리는데, 자가 업데이트 직후 그 추출이 경합해
+"Failed to load Python DLL" 오류가 날 수 있어 onedir로 전환했다.
 """
 
 import fnmatch
@@ -28,10 +32,17 @@ import zipfile
 from datetime import datetime, timedelta
 
 APP_NAME = "Raks Create Server"
-APP_VERSION = "1.0.3"
+APP_VERSION = "1.0.4"
 UPDATE_REPO = "BroRaks/Create-Server"   # 자가 업데이트 확인 레포
 PACK_REPO = "BroRaks/Create"            # 모드팩(pack.zip) 레포
-EXE_ASSET_NAME = "CreateServer.exe"     # 릴리스 자산 이름 (워크플로와 일치)
+ZIP_ASSET_NAME = "CreateServer.zip"     # onedir 배포 자산 (워크플로와 일치)
+# 구버전(<=1.0.3) 업데이트 로직은 이 exe 자산만 찾는다. 전환기인
+# v1.0.4 릴리스에만 onefile exe를 함께 올려 구버전이 업데이트 버튼으로
+# 1.0.4까지 올라올 수 있게 하고, 다음 릴리스부터는 zip만 올린다.
+EXE_ASSET_NAME = "CreateServer.exe"
+INTERNAL_DIR_NAME = "_internal"         # PyInstaller onedir 라이브러리 폴더
+UPDATE_STAGING_NAME = ".createserver-update-staging"
+UPDATE_BACKUP_NAME = ".createserver-backup"
 # NeoForge 21.1의 TPS 명령. 구 Forge의 "forge tps"는 Unknown command로 거부된다.
 # 근거: neoforge-21.1.268-universal.jar의 TPSCommand 클래스와
 # lang 키 commands.neoforge.tps.overall/dimension 확인 (2026-12-14).
@@ -785,21 +796,58 @@ def sync_kubejs(cfg, log_cb, progress_cb=None):
 # ----------------------------------------------------------------------
 # 자가 업데이트 (BroRaks/Create-Server 릴리스)
 # ----------------------------------------------------------------------
-def check_self_update():
-    """(최신태그, 자산, 새버전여부) 반환."""
-    rel = github_latest_release(UPDATE_REPO)
+def is_onedir_install(directory=None, frozen=None):
+    """onedir 배포본으로 실행 중인지 (exe 옆에 _internal 폴더가 있는지)."""
+    if frozen is None:
+        frozen = getattr(sys, "frozen", False)
+    if not frozen:
+        return False
+    directory = directory or app_dir()
+    return os.path.isdir(os.path.join(directory, INTERNAL_DIR_NAME))
+
+
+def needs_onedir_conversion(directory=None, frozen=None):
+    """onefile 배포본으로 실행 중이라 onedir 전환이 필요한지."""
+    if frozen is None:
+        frozen = getattr(sys, "frozen", False)
+    return bool(frozen) and not is_onedir_install(directory, frozen)
+
+
+def check_self_update(release=None, directory=None, frozen=None):
+    """
+    자가 업데이트 가능 여부 dict 반환:
+      tag: 최신 릴리스 태그
+      asset: 받을 자산 (zip 우선, 없으면 구형 exe 폴백)
+      newer: 새 버전인지
+      convert: 버전은 같아도 onefile -> onedir 전환이 필요한지
+      available: 업데이트/전환을 실행할 수 있는지
+    """
+    rel = release if release is not None \
+        else github_latest_release(UPDATE_REPO)
     tag = rel.get("tag_name", "")
-    asset = find_asset(rel, EXE_ASSET_NAME)
-    return tag, asset, is_newer(tag)
+    zip_asset = find_asset(rel, ZIP_ASSET_NAME)
+    asset = zip_asset or find_asset(rel, EXE_ASSET_NAME)
+    newer = is_newer(tag)
+    # 전환은 zip 자산이 있을 때만 가능하다. 같은 버전이라도 onefile로
+    # 실행 중이면 zip을 받아 onedir로 갈아타는 것이 목적이다.
+    convert = bool(zip_asset) and not newer and \
+        needs_onedir_conversion(directory, frozen)
+    return {
+        "tag": tag,
+        "asset": asset,
+        "newer": newer,
+        "convert": convert,
+        "available": bool(asset) and (newer or convert),
+    }
 
 
-def validate_downloaded_exe(path, expected_size=None):
+def validate_downloaded_exe(path, expected_size=None, min_size=1024 * 1024):
     """
     다운로드한 exe가 완전한지 검증한다. 불완전하면 RuntimeError.
     - 릴리스 자산 크기와 정확히 일치하는지 (크기를 알 때)
     - 최소 크기, MZ 헤더, PE 시그니처 확인
-    불완전한 exe로 교체하면 PyInstaller가 임시 폴더에 python312.dll을
-    제대로 풀지 못해 "Failed to load Python DLL" 오류가 난다.
+    onedir exe는 부트로더만 담겨 onefile보다 작을 수 있어 min_size를
+    낮춰 부를 수 있다.
     """
     try:
         size = os.path.getsize(path)
@@ -814,7 +862,7 @@ def validate_downloaded_exe(path, expected_size=None):
         raise RuntimeError(
             f"다운로드가 불완전합니다: {size}/{expected_size} bytes. "
             "교체하지 않았습니다. 다시 시도하세요.")
-    if size < 1024 * 1024:
+    if size < min_size:
         raise RuntimeError(
             f"다운로드한 파일이 너무 작습니다: {size} bytes. "
             "교체하지 않았습니다.")
@@ -832,6 +880,106 @@ def validate_downloaded_exe(path, expected_size=None):
             raise RuntimeError("다운로드한 exe 헤더가 손상됐습니다. "
                                "교체하지 않았습니다.")
     return size
+
+
+def validate_downloaded_zip(path, expected_size=None):
+    """다운로드한 zip이 완전한지 검증한다. 불완전하면 RuntimeError."""
+    try:
+        size = os.path.getsize(path)
+    except OSError as e:
+        raise RuntimeError(f"다운로드한 파일을 찾을 수 없습니다: {e}")
+    if expected_size:
+        try:
+            expected_size = int(expected_size)
+        except (TypeError, ValueError):
+            expected_size = None
+    if expected_size and size != expected_size:
+        raise RuntimeError(
+            f"다운로드가 불완전합니다: {size}/{expected_size} bytes. "
+            "교체하지 않았습니다. 다시 시도하세요.")
+    if size < 1024 * 1024:
+        raise RuntimeError(
+            f"다운로드한 파일이 너무 작습니다: {size} bytes. "
+            "교체하지 않았습니다.")
+    if not zipfile.is_zipfile(path):
+        raise RuntimeError("다운로드한 파일이 zip 형식이 아닙니다. "
+                           "교체하지 않았습니다.")
+    return size
+
+
+def _safe_zip_members(zf):
+    """zip 항목 목록을 검증해 [(ZipInfo, 정규화경로)] 반환.
+
+    절대경로/상위 폴더 탈출(..) 항목이 있으면 RuntimeError.
+    """
+    members = []
+    for info in zf.infolist():
+        name = info.filename.replace("\\", "/")
+        if not name or name.endswith("/"):
+            continue
+        parts = [p for p in name.split("/") if p not in ("", ".")]
+        if name.startswith("/") or ".." in parts or \
+                (len(parts) and ":" in parts[0]):
+            raise RuntimeError(
+                f"zip에 안전하지 않은 경로가 있습니다: {info.filename}. "
+                "교체하지 않았습니다.")
+        members.append((info, "/".join(parts)))
+    return members
+
+
+def extract_update_zip(zip_path, dest_dir):
+    """
+    onedir zip을 dest_dir에 풀고, CreateServer.exe가 있는 루트 폴더를
+    반환한다. zip 루트에 exe+_internal이 바로 있어도 되고,
+    CreateServer/ 같은 상위 폴더 하나를 감싸고 있어도 된다.
+    구조가 맞지 않으면 RuntimeError (기존 설치는 건드리지 않는다).
+    """
+    with zipfile.ZipFile(zip_path) as zf:
+        bad = zf.testzip()
+        if bad is not None:
+            raise RuntimeError(
+                f"zip이 손상됐습니다 (깨진 항목: {bad}). 교체하지 않았습니다.")
+        members = _safe_zip_members(zf)
+        names = [name for _, name in members]
+        # exe 위치로 루트 접두사를 정한다
+        prefix = None
+        for name in names:
+            if name == EXE_ASSET_NAME:
+                prefix = ""
+                break
+            if name.endswith("/" + EXE_ASSET_NAME) and \
+                    name.count("/") == 1:
+                prefix = name.split("/")[0] + "/"
+                break
+        if prefix is None:
+            raise RuntimeError(
+                f"zip 안에 {EXE_ASSET_NAME}가 없습니다. 교체하지 않았습니다.")
+        internal_prefix = prefix + INTERNAL_DIR_NAME + "/"
+        if not any(n.startswith(internal_prefix) for n in names):
+            raise RuntimeError(
+                f"zip 안에 {INTERNAL_DIR_NAME} 폴더가 없습니다. "
+                "onedir 배포본이 아닙니다. 교체하지 않았습니다.")
+        os.makedirs(dest_dir, exist_ok=True)
+        dest_abs = os.path.abspath(dest_dir)
+        for info, name in members:
+            target = os.path.abspath(os.path.join(dest_abs, *name.split("/")))
+            if os.path.commonpath([dest_abs, target]) != dest_abs:
+                raise RuntimeError(
+                    f"zip에 안전하지 않은 경로가 있습니다: {info.filename}. "
+                    "교체하지 않았습니다.")
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with zf.open(info) as src, open(target, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+    root = os.path.join(dest_dir, *prefix.rstrip("/").split("/")) \
+        if prefix else dest_dir
+    validate_downloaded_exe(os.path.join(root, EXE_ASSET_NAME),
+                            min_size=100 * 1024)
+    internal = os.path.join(root, INTERNAL_DIR_NAME)
+    if not os.path.isdir(internal) or not os.listdir(internal):
+        raise RuntimeError(
+            f"풀어낸 {INTERNAL_DIR_NAME} 폴더가 비어 있습니다. "
+            "교체하지 않았습니다.")
+    return root
 
 
 def build_update_bat_script():
@@ -920,6 +1068,127 @@ def build_update_bat_script():
     return "\r\n".join(lines) + "\r\n"
 
 
+def build_zip_update_bat_script():
+    """
+    onedir(zip) 교체+재실행 배치 스크립트 (순수 ASCII, 경로는 환경변수).
+    - 기존 PID와 같은 이름 프로세스가 완전히 사라질 때까지 대기
+      (타임아웃 시 아무것도 바꾸지 않고 중단)
+    - 현재 exe와 _internal을 백업 폴더로 옮긴 뒤 스테이징의 새
+      exe+_internal을 제자리로 옮긴다. config.json 등 사용자 파일은
+      건드리지 않는다. 스테이징/백업이 설치 폴더 안에 있어 같은
+      볼륨 rename이라 이동이 빠르고 원자적이다.
+    - 새 exe 실행 후 프로세스 생존 확인, 실패하면 백업으로 복원
+    - 성공해도 백업은 남긴다. 새 버전이 GUI까지 정상 기동하면
+      cleanup_update_backup()이 지운다.
+    환경변수: CS_UPDATE_STAGE(새 파일 루트), CS_UPDATE_CUR(현재 exe),
+    CS_UPDATE_DIR(설치 폴더), CS_UPDATE_PID, CS_UPDATE_IMAGE,
+    CS_UPDATE_LOCK, CS_UPDATE_BACKUP, CS_UPDATE_STAGING(정리 대상)
+    """
+    lines = [
+        "@echo off",
+        "setlocal EnableExtensions",
+        'set "STAGE=%CS_UPDATE_STAGE%"',
+        'set "CUR=%CS_UPDATE_CUR%"',
+        'set "DIR=%CS_UPDATE_DIR%"',
+        'set "PID=%CS_UPDATE_PID%"',
+        'set "IMAGE=%CS_UPDATE_IMAGE%"',
+        'set "LOCK=%CS_UPDATE_LOCK%"',
+        'set "BACKUP=%CS_UPDATE_BACKUP%"',
+        'set "STAGING=%CS_UPDATE_STAGING%"',
+        'set "INTERNAL=%DIR%\\_internal"',
+        # 1이 되기 전 실패(구 _internal 백업 실패)에서는 복원 시
+        # 제자리에 있는 구 _internal을 지우면 안 된다.
+        'set "INTERNAL_TOUCHED=0"',
+        "set /a WAITED=0",
+        ":wait_pid",
+        'tasklist /FI "PID eq %PID%" /NH 2>nul | find "%PID%" >nul',
+        "if errorlevel 1 goto pid_gone",
+        "if %WAITED% GEQ 120 goto abort",
+        "ping -n 2 127.0.0.1 >nul",
+        "set /a WAITED+=1",
+        "goto wait_pid",
+        ":pid_gone",
+        "set /a WAITED=0",
+        ":wait_image",
+        'tasklist /FI "IMAGENAME eq %IMAGE%" /NH 2>nul | find /I "%IMAGE%" >nul',
+        "if errorlevel 1 goto image_gone",
+        "if %WAITED% GEQ 30 goto abort",
+        "ping -n 2 127.0.0.1 >nul",
+        "set /a WAITED+=1",
+        "goto wait_image",
+        ":image_gone",
+        "ping -n 3 127.0.0.1 >nul",
+        'if exist "%BACKUP%" rmdir /s /q "%BACKUP%" >nul 2>&1',
+        'mkdir "%BACKUP%" >nul 2>&1',
+        "set /a TRIED=0",
+        ":backup_exe",
+        'move /y "%CUR%" "%BACKUP%\\CreateServer.exe" >nul 2>&1',
+        "if not errorlevel 1 goto backup_internal",
+        "set /a TRIED+=1",
+        "if %TRIED% GEQ 30 goto abort_replace",
+        "ping -n 2 127.0.0.1 >nul",
+        "goto backup_exe",
+        ":backup_internal",
+        'if not exist "%INTERNAL%" goto install_exe',
+        "set /a TRIED=0",
+        ":backup_internal_retry",
+        'move /y "%INTERNAL%" "%BACKUP%\\_internal" >nul 2>&1',
+        "if not errorlevel 1 goto install_exe",
+        "set /a TRIED+=1",
+        "if %TRIED% GEQ 30 goto restore_old",
+        "ping -n 2 127.0.0.1 >nul",
+        "goto backup_internal_retry",
+        ":install_exe",
+        'set "INTERNAL_TOUCHED=1"',
+        "set /a TRIED=0",
+        ":install_exe_retry",
+        'move /y "%STAGE%\\CreateServer.exe" "%CUR%" >nul 2>&1',
+        "if not errorlevel 1 goto install_internal",
+        "set /a TRIED+=1",
+        "if %TRIED% GEQ 30 goto restore_old",
+        "ping -n 2 127.0.0.1 >nul",
+        "goto install_exe_retry",
+        ":install_internal",
+        "set /a TRIED=0",
+        ":install_internal_retry",
+        'move /y "%STAGE%\\_internal" "%INTERNAL%" >nul 2>&1',
+        "if not errorlevel 1 goto launch_new",
+        "set /a TRIED+=1",
+        "if %TRIED% GEQ 30 goto restore_old",
+        "ping -n 2 127.0.0.1 >nul",
+        "goto install_internal_retry",
+        ":launch_new",
+        "ping -n 3 127.0.0.1 >nul",
+        'start "" /D "%DIR%" "%CUR%"',
+        "ping -n 7 127.0.0.1 >nul",
+        'tasklist /FI "IMAGENAME eq %IMAGE%" /NH 2>nul | find /I "%IMAGE%" >nul',
+        "if errorlevel 1 goto restore_old",
+        # 백업은 지우지 않는다. 새 버전 정상 기동 시
+        # cleanup_update_backup()이 정리한다.
+        "goto cleanup",
+        ":restore_old",
+        'del /f /q "%CUR%" >nul 2>&1',
+        'if "%INTERNAL_TOUCHED%"=="1" if exist "%INTERNAL%" rmdir /s /q "%INTERNAL%" >nul 2>&1',
+        'if exist "%BACKUP%\\CreateServer.exe" move /y "%BACKUP%\\CreateServer.exe" "%CUR%" >nul 2>&1',
+        'if exist "%BACKUP%\\_internal" move /y "%BACKUP%\\_internal" "%INTERNAL%" >nul 2>&1',
+        'rmdir /s /q "%BACKUP%" >nul 2>&1',
+        "ping -n 3 127.0.0.1 >nul",
+        'if exist "%CUR%" start "" /D "%DIR%" "%CUR%"',
+        "goto cleanup",
+        ":abort_replace",
+        'rmdir /s /q "%BACKUP%" >nul 2>&1',
+        'if exist "%CUR%" start "" /D "%DIR%" "%CUR%"',
+        "goto cleanup",
+        ":abort",
+        ":cleanup",
+        'if defined STAGING rmdir /s /q "%STAGING%" >nul 2>&1',
+        'if defined LOCK rmdir /s /q "%LOCK%" >nul 2>&1',
+        '(goto) 2>nul & del "%~f0"',
+        "exit /b 0",
+    ]
+    return "\r\n".join(lines) + "\r\n"
+
+
 def _acquire_update_lock():
     """업데이트 중복 실행 방지 잠금 폴더. 오래된 잠금은 회수한다."""
     import tempfile
@@ -941,57 +1210,125 @@ def _acquire_update_lock():
 
 
 def cleanup_update_backup():
-    """새 버전이 정상 기동했으면 지난 업데이트의 .old 백업을 정리한다."""
+    """
+    새 버전이 정상 기동했으면 지난 업데이트 백업을 정리한다.
+    - 구형 onefile 업데이트의 CreateServer.exe.old
+    - onedir(zip) 업데이트의 .createserver-backup 폴더
+    - 중단된 업데이트가 남긴 스테이징 폴더
+    """
     if not getattr(sys, "frozen", False):
         return
-    old = os.path.abspath(sys.executable) + ".old"
     try:
-        os.remove(old)
+        os.remove(os.path.abspath(sys.executable) + ".old")
     except OSError:
         pass
+    for name in (UPDATE_BACKUP_NAME, UPDATE_STAGING_NAME):
+        shutil.rmtree(os.path.join(app_dir(), name), ignore_errors=True)
+
+
+def _launch_update_bat(script, env_extra, cwd):
+    import tempfile
+    tmp_dir = tempfile.mkdtemp(prefix="createserver-update-")
+    bat = os.path.join(tmp_dir, "update.bat")
+    with open(bat, "w", encoding="ascii") as f:
+        f.write(script)
+    env = dict(os.environ)
+    env.update(env_extra)
+    subprocess.Popen(
+        ["cmd", "/c", bat], env=env, cwd=cwd,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def _perform_zip_update(asset, lock, progress_cb=None):
+    """
+    onedir zip을 설치 폴더 안 스테이징에 받아 풀고 검증한 뒤,
+    종료 후 exe+_internal을 교체+재실행하는 배치를 실행한다.
+    config.json 등 사용자 파일은 건드리지 않는다.
+    스테이징을 설치 폴더 안에 두는 이유: 같은 볼륨 rename으로
+    교체할 수 있고, 쓰기 권한이 없으면 종료 전에 오류로 알 수 있다.
+    """
+    install_dir = app_dir()
+    current_exe = os.path.abspath(sys.executable)
+    staging = os.path.join(install_dir, UPDATE_STAGING_NAME)
+    shutil.rmtree(staging, ignore_errors=True)
+    try:
+        os.makedirs(staging)
+    except OSError as e:
+        raise RuntimeError(
+            f"설치 폴더에 쓸 수 없어 업데이트할 수 없습니다: {install_dir} "
+            f"({e}). 프로그램을 쓰기 가능한 폴더로 옮긴 뒤 다시 시도하세요.")
+    try:
+        part_zip = os.path.join(staging, ZIP_ASSET_NAME + ".part")
+        zip_path = os.path.join(staging, ZIP_ASSET_NAME)
+        download_file(asset["browser_download_url"], part_zip,
+                      progress_cb=lambda d, t: progress_cb
+                      and progress_cb(d, t))
+        validate_downloaded_zip(part_zip, expected_size=asset.get("size"))
+        os.replace(part_zip, zip_path)
+        stage_root = extract_update_zip(
+            zip_path, os.path.join(staging, "app"))
+        os.remove(zip_path)
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    _launch_update_bat(build_zip_update_bat_script(), {
+        "CS_UPDATE_STAGE": stage_root,
+        "CS_UPDATE_STAGING": staging,
+        "CS_UPDATE_BACKUP": os.path.join(install_dir, UPDATE_BACKUP_NAME),
+        "CS_UPDATE_CUR": current_exe,
+        "CS_UPDATE_DIR": install_dir,
+        "CS_UPDATE_PID": str(os.getpid()),
+        "CS_UPDATE_IMAGE": os.path.basename(current_exe),
+        "CS_UPDATE_LOCK": lock,
+    }, cwd=install_dir)
+
+
+def _perform_legacy_exe_update(asset, lock, progress_cb=None):
+    """
+    구형 onefile exe 자산으로 교체한다 (zip 자산이 없는 릴리스용 폴백).
+    v1.0.4 이후 릴리스는 zip만 올리므로 평소에는 쓰이지 않는다.
+    """
+    import tempfile
+    tmp_dir = tempfile.mkdtemp(prefix="createserver-update-")
+    part_exe = os.path.join(tmp_dir, EXE_ASSET_NAME + ".part")
+    new_exe = os.path.join(tmp_dir, EXE_ASSET_NAME)
+    download_file(asset["browser_download_url"], part_exe,
+                  progress_cb=lambda d, t: progress_cb
+                  and progress_cb(d, t))
+    validate_downloaded_exe(part_exe, expected_size=asset.get("size"))
+    os.replace(part_exe, new_exe)
+    current_exe = os.path.abspath(sys.executable)
+    _launch_update_bat(build_update_bat_script(), {
+        "CS_UPDATE_NEW": new_exe,
+        "CS_UPDATE_CUR": current_exe,
+        "CS_UPDATE_DIR": os.path.dirname(current_exe),
+        "CS_UPDATE_PID": str(os.getpid()),
+        "CS_UPDATE_IMAGE": os.path.basename(current_exe),
+        "CS_UPDATE_LOCK": lock,
+    }, cwd=os.path.dirname(current_exe))
 
 
 def perform_self_update(asset, progress_cb=None):
     """
-    새 exe를 임시 폴더에 받고 검증한 뒤, 종료 후 교체+재실행하는
-    배치 스크립트를 실행하고 True 반환 (호출자가 앱을 종료해야 한다).
+    새 버전을 받아 검증한 뒤, 종료 후 교체+재실행하는 배치 스크립트를
+    실행하고 True 반환 (호출자가 앱을 종료해야 한다).
+    zip 자산이면 onedir 교체, exe 자산이면 구형 onefile 교체.
     검증에 실패하면 교체하지 않고 RuntimeError를 던진다.
     개발 모드(python 실행)에서는 RuntimeError.
     """
     if not getattr(sys, "frozen", False):
         raise RuntimeError("개발 모드(python main.py)에서는 자가 업데이트를 "
-                           "할 수 없습니다. 릴리스 exe에서 실행하세요.")
+                           "할 수 없습니다. 릴리스 배포본에서 실행하세요.")
     if not asset:
-        raise ValueError(f"릴리스에 {EXE_ASSET_NAME} 자산이 없습니다.")
-    import tempfile
+        raise ValueError(
+            f"릴리스에 {ZIP_ASSET_NAME} 자산이 없습니다. 릴리스 페이지에서 "
+            f"{ZIP_ASSET_NAME}을 직접 받아 압축을 풀어 실행하세요.")
     lock = _acquire_update_lock()
     try:
-        tmp_dir = tempfile.mkdtemp(prefix="createserver-update-")
-        part_exe = os.path.join(tmp_dir, EXE_ASSET_NAME + ".part")
-        new_exe = os.path.join(tmp_dir, EXE_ASSET_NAME)
-        download_file(asset["browser_download_url"], part_exe,
-                      progress_cb=lambda d, t: progress_cb
-                      and progress_cb(d, t))
-        validate_downloaded_exe(part_exe,
-                                expected_size=asset.get("size"))
-        os.replace(part_exe, new_exe)
-        current_exe = os.path.abspath(sys.executable)
-        bat = os.path.join(tmp_dir, "update.bat")
-        with open(bat, "w", encoding="ascii") as f:
-            f.write(build_update_bat_script())
-        env = dict(os.environ)
-        env.update({
-            "CS_UPDATE_NEW": new_exe,
-            "CS_UPDATE_CUR": current_exe,
-            "CS_UPDATE_DIR": os.path.dirname(current_exe),
-            "CS_UPDATE_PID": str(os.getpid()),
-            "CS_UPDATE_IMAGE": os.path.basename(current_exe),
-            "CS_UPDATE_LOCK": lock,
-        })
-        subprocess.Popen(
-            ["cmd", "/c", bat], env=env,
-            cwd=os.path.dirname(current_exe),
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if (asset.get("name") or "").lower().endswith(".zip"):
+            _perform_zip_update(asset, lock, progress_cb)
+        else:
+            _perform_legacy_exe_update(asset, lock, progress_cb)
     except Exception:
         shutil.rmtree(lock, ignore_errors=True)
         raise
@@ -1048,7 +1385,7 @@ def run_gui():
                      "설정 탭에서 서버 폴더를 지정하고 [서버 시작]을 누르세요.",
                      "info")
             if not getattr(sys, "frozen", False):
-                self.log("개발 모드: 자가 업데이트는 릴리스 exe에서만 동작합니다.",
+                self.log("개발 모드: 자가 업데이트는 릴리스 배포본에서만 동작합니다.",
                          "warn")
 
         # ---------- UI 구성 ----------
@@ -1801,18 +2138,27 @@ def run_gui():
         def _update_check_worker(self):
             try:
                 self.log("[업데이트] 최신 릴리스 확인 중...", "system")
-                tag, asset, newer = check_self_update()
-                if not newer:
+                info = check_self_update()
+                tag, asset = info["tag"], info["asset"]
+                if not info["available"]:
                     self.log(f"[업데이트] 현재 v{APP_VERSION}가 최신입니다 "
                              f"(릴리스 {tag}).", "system")
                     return
                 if not getattr(sys, "frozen", False):
                     self.log(f"[업데이트] 새 버전 {tag}가 있지만 개발 모드라 "
-                             "자가 업데이트를 할 수 없습니다. 릴리스 exe를 "
-                             "받아 교체하세요.", "warn")
+                             "자가 업데이트를 할 수 없습니다. 릴리스에서 "
+                             f"{ZIP_ASSET_NAME}을 받아 압축을 풀어 실행하세요.",
+                             "warn")
                     return
                 from tkinter import messagebox
-                msg = f"새 버전 {tag}가 있습니다. 지금 업데이트할까요?"
+                if info["convert"]:
+                    msg = (f"현재 v{APP_VERSION}가 최신이지만 구형(onefile) "
+                           "배포본으로 실행 중입니다.\n"
+                           "업데이트 후 'Failed to load Python DLL' 오류가 "
+                           "나지 않는 폴더형(onedir) 배포본으로 전환할까요?\n"
+                           "(설정 파일 config.json은 그대로 유지됩니다)")
+                else:
+                    msg = f"새 버전 {tag}가 있습니다. 지금 업데이트할까요?"
                 if self.state in ("starting", "running"):
                     msg += ("\n\n서버가 실행 중입니다. 업데이트하면 이 프로그램이"
                             " 재시작되고 서버 콘솔 연결이 끊깁니다.\n"
