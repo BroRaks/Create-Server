@@ -28,7 +28,7 @@ import zipfile
 from datetime import datetime, timedelta
 
 APP_NAME = "Raks Create Server"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 UPDATE_REPO = "BroRaks/Create-Server"   # 자가 업데이트 확인 레포
 PACK_REPO = "BroRaks/Create"            # 모드팩(pack.zip) 레포
 EXE_ASSET_NAME = "CreateServer.exe"     # 릴리스 자산 이름 (워크플로와 일치)
@@ -137,6 +137,35 @@ def classify_line(line):
     if "[Server thread/INFO]" in line or "/INFO]" in line:
         return "info"
     return "plain"
+
+
+def drain_queue_batch(q, max_items=300, time_budget=0.03):
+    """큐에서 최대 max_items개 / time_budget초까지만 꺼낸다.
+
+    UI 스레드 폴링에서 무제한으로 비우면 로그 폭주 시 한 번의
+    콜백이 수 초~수 분 걸려 창이 '응답 없음'이 된다.
+    """
+    items = []
+    deadline = time.monotonic() + time_budget
+    while len(items) < max_items:
+        try:
+            items.append(q.get_nowait())
+        except queue.Empty:
+            break
+        if len(items) % 50 == 0 and time.monotonic() >= deadline:
+            break
+    return items
+
+
+def group_log_lines(batch):
+    """연속된 같은 태그 줄들을 하나의 삽입 문자열로 묶는다."""
+    groups = []
+    for text, tag in batch:
+        if groups and groups[-1][1] == tag:
+            groups[-1][0].append(text)
+        else:
+            groups.append(([text], tag))
+    return [("\n".join(lines) + "\n", tag) for lines, tag in groups]
 
 
 def parse_join(line):
@@ -729,6 +758,10 @@ def run_gui():
             self.tps = None
             self.tick_ms = None
             self.log_queue = queue.Queue()
+            self.ui_queue = queue.Queue()   # 작업 스레드 -> UI 스레드 호출
+            self._monitor_cache = {}
+            self._stdin_queue = None
+            self._last_progress_at = 0.0
             self.cmd_history = []
             self.cmd_hist_idx = None
             self.suppress_tps_until = 0
@@ -739,6 +772,8 @@ def run_gui():
             self.last_sched_warn_date = None
             self.busy = False           # 백업/동기화/업데이트 작업 중
             self._build_ui()
+            threading.Thread(target=self._monitor_worker,
+                             daemon=True).start()
             self.root.after(100, self._poll_queue)
             self.root.after(1000, self._tick)
             self.log(f"{APP_NAME} v{APP_VERSION} 준비 완료. "
@@ -1042,10 +1077,21 @@ def run_gui():
         def log(self, text, tag="plain"):
             self.log_queue.put((text, tag))
 
-        def _append_console(self, text, tag):
+        def _ui_call(self, fn):
+            """작업 스레드에서 UI를 건드릴 때 쓰는 유일한 통로.
+
+            Tkinter는 스레드 안전하지 않아 작업 스레드에서 root.after나
+            messagebox를 직접 부르면 Windows에서 창이 얼 수 있다.
+            """
+            self.ui_queue.put(fn)
+
+        def _append_console_batch(self, batch):
+            if not batch:
+                return
             self.console.configure(state="normal")
-            self.console.insert("end", text + "\n", tag)
-            # 콘솔이 무한히 커지지 않게 앞부분 정리
+            for text, tag in group_log_lines(batch):
+                self.console.insert("end", text, tag)
+            # 콘솔이 무한히 커지지 않게 앞부분 정리 (배치당 1회)
             lines = int(self.console.index("end-1c").split(".")[0])
             if lines > 5000:
                 self.console.delete("1.0", f"{lines - 4000}.0")
@@ -1054,13 +1100,19 @@ def run_gui():
                 self.console.see("end")
 
         def _poll_queue(self):
-            try:
-                while True:
-                    text, tag = self.log_queue.get_nowait()
-                    self._append_console(text, tag)
-            except queue.Empty:
-                pass
-            self.root.after(100, self._poll_queue)
+            # 작업 스레드가 요청한 UI 호출 처리 (개수 제한)
+            for fn in drain_queue_batch(self.ui_queue, max_items=50,
+                                        time_budget=0.02):
+                try:
+                    fn()
+                except Exception:
+                    pass
+            # 콘솔 로그는 배치로만 삽입해 로그 폭주에도 UI가 반응하게
+            batch = drain_queue_batch(self.log_queue, max_items=300,
+                                      time_budget=0.03)
+            self._append_console_batch(batch)
+            backlog = not self.log_queue.empty() or not self.ui_queue.empty()
+            self.root.after(10 if backlog else 100, self._poll_queue)
 
         def _quick(self, cmd):
             if cmd.endswith(" "):
@@ -1091,18 +1143,38 @@ def run_gui():
             self.cmd_var.set("")
             self.send_command(cmd)
 
+        def _write_stdin(self, cmd):
+            """서버 stdin 쓰기는 전용 스레드가 한다.
+
+            서버가 시작 중이라 stdin을 안 읽으면 파이프가 차서
+            UI 스레드의 write/flush가 블록될 수 있다.
+            """
+            if self._stdin_queue is not None:
+                self._stdin_queue.put(cmd)
+                return True
+            return False
+
+        def _stdin_writer(self, proc, q):
+            while True:
+                cmd = q.get()
+                if cmd is None:
+                    return
+                try:
+                    proc.stdin.write(cmd + "\n")
+                    proc.stdin.flush()
+                except Exception as e:
+                    self.log(f"[명령 실패] {e}", "error")
+                    return
+
         def send_command(self, cmd):
             if not self.proc or self.proc.poll() is not None:
                 self.log(f"[명령 무시] 서버가 꺼져 있습니다: {cmd}", "warn")
                 return False
-            try:
-                self.proc.stdin.write(cmd + "\n")
-                self.proc.stdin.flush()
+            if self._write_stdin(cmd):
                 self.log(f"> {cmd}", "system")
                 return True
-            except Exception as e:
-                self.log(f"[명령 실패] {e}", "error")
-                return False
+            self.log(f"[명령 실패] 입력 통로가 없습니다: {cmd}", "error")
+            return False
 
         # ---------- 서버 제어 ----------
         def _set_state(self, state):
@@ -1137,12 +1209,21 @@ def run_gui():
                 return
             self.log(f"[서버] 시작합니다 ({desc}): {cmd}", "system")
             try:
+                # --windowed exe(콘솔 없음)에서 java/cmd를 띄우면 새
+                # 검은 콘솔 창이 할당되므로 CREATE_NO_WINDOW로 막는다.
+                # bat 방식도 cmd에 적용하면 자식 java까지 창이 안 뜬다.
+                # stdin/stdout 파이프 동작에는 영향이 없다.
+                creationflags = 0
+                if sys.platform == "win32":
+                    creationflags = getattr(
+                        subprocess, "CREATE_NO_WINDOW", 0)
                 self.proc = subprocess.Popen(
                     cmd, cwd=cfg["server_dir"],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT, text=True,
                     encoding="utf-8", errors="replace", bufsize=1,
-                    shell=isinstance(cmd, str))
+                    shell=isinstance(cmd, str),
+                    creationflags=creationflags)
             except Exception as e:
                 from tkinter import messagebox
                 messagebox.showerror("서버 시작 실패", f"프로세스 실행 실패: {e}")
@@ -1152,6 +1233,10 @@ def run_gui():
             self.players.clear()
             self.tps = None
             self._set_state("starting")
+            self._stdin_queue = queue.Queue()
+            threading.Thread(target=self._stdin_writer,
+                             args=(self.proc, self._stdin_queue),
+                             daemon=True).start()
             threading.Thread(target=self._reader, daemon=True).start()
 
         def _reader(self):
@@ -1165,7 +1250,7 @@ def run_gui():
             code = proc.wait()
             self.log_queue.put((f"[서버] 프로세스 종료 (exit code {code})",
                                 "system"))
-            self.root.after(0, lambda: self._on_process_exit(code))
+            self._ui_call(lambda: self._on_process_exit(code))
 
         def _handle_server_line(self, line):
             # TPS 자동 조회 응답은 콘솔을 오염시키지 않게 숨김
@@ -1190,7 +1275,7 @@ def run_gui():
                 if names or _cur == 0:
                     self.players = set(names)
             if RE_DONE.search(line) and self.state == "starting":
-                self.root.after(0, lambda: self._set_state("running"))
+                self._ui_call(lambda: self._set_state("running"))
                 self.log("[서버] 시작 완료!", "system")
             self.log(line, classify_line(line))
 
@@ -1228,15 +1313,24 @@ def run_gui():
                     "정말 강제 종료할까요?"):
                 return
             self.pending_restart_at = None
-            if self.proc and self.proc.poll() is None:
-                try:
-                    if psutil:
-                        parent = psutil.Process(self.proc.pid)
-                        for child in parent.children(recursive=True):
-                            child.kill()
-                    self.proc.kill()
-                except Exception as e:
-                    self.log(f"[강제 종료 실패] {e}", "error")
+            proc = self.proc
+            if proc and proc.poll() is None:
+                # 프로세스 트리 열거/종료는 UI 스레드에서 하지 않는다.
+                # CREATE_NO_WINDOW와 무관하게 트리 종료는 그대로 동작한다.
+                def _kill():
+                    try:
+                        if psutil:
+                            parent = psutil.Process(proc.pid)
+                            for child in parent.children(recursive=True):
+                                try:
+                                    child.kill()
+                                except Exception:
+                                    pass
+                        proc.kill()
+                    except Exception as e:
+                        self.log(f"[강제 종료 실패] {e}", "error")
+
+                threading.Thread(target=_kill, daemon=True).start()
 
         def on_restart(self):
             if self.state != "running":
@@ -1255,19 +1349,30 @@ def run_gui():
             return os.path.join(self.cfg.get("server_dir", ""), "backups")
 
         def refresh_backup_list(self):
-            try:
-                self.backup_list.delete(0, "end")
-                d = self.backup_dir()
-                if os.path.isdir(d):
-                    files = sorted(
-                        (f for f in os.listdir(d) if f.endswith(".zip")),
-                        reverse=True)
-                    for f in files:
-                        size = os.path.getsize(os.path.join(d, f))
-                        self.backup_list.insert(
-                            "end", f"{f}  ({human_bytes(size)})")
-            except Exception:
-                pass
+            d = self.backup_dir()
+
+            def _scan():
+                entries = []
+                try:
+                    if os.path.isdir(d):
+                        files = sorted(
+                            (f for f in os.listdir(d)
+                             if f.endswith(".zip")),
+                            reverse=True)
+                        for f in files:
+                            size = os.path.getsize(os.path.join(d, f))
+                            entries.append(f"{f}  ({human_bytes(size)})")
+                except Exception:
+                    pass
+
+                def _apply():
+                    self.backup_list.delete(0, "end")
+                    for entry in entries:
+                        self.backup_list.insert("end", entry)
+
+                self._ui_call(_apply)
+
+            threading.Thread(target=_scan, daemon=True).start()
 
         def open_backup_dir(self):
             d = self.backup_dir()
@@ -1307,7 +1412,7 @@ def run_gui():
                          + (f", 오래된 백업 {len(removed)}개 삭제"
                             if removed else ""), "system")
                 self.last_backup_at = time.time()
-                self.root.after(0, self.refresh_backup_list)
+                self._ui_call(self.refresh_backup_list)
             except Exception as e:
                 self.log(f"[백업 실패] {e}", "error")
             finally:
@@ -1354,12 +1459,12 @@ def run_gui():
                     lines += [f"· {n} — {r}" for n, r in result["ambiguous"]]
                     lines.append("필요하면 설정의 수동 제외 패턴에 추가하세요.")
                 from tkinter import messagebox
-                self.root.after(0, lambda: messagebox.showinfo(
+                self._ui_call(lambda: messagebox.showinfo(
                     "모드팩 동기화 결과", "\n".join(lines)))
             except Exception as e:
                 self.log(f"[동기화 실패] {e}", "error")
                 from tkinter import messagebox
-                self.root.after(0, lambda: messagebox.showerror(
+                self._ui_call(lambda: messagebox.showerror(
                     "모드팩 동기화 실패", str(e)))
             finally:
                 self._show_progress(False)
@@ -1391,7 +1496,19 @@ def run_gui():
                     msg += ("\n\n서버가 실행 중입니다. 업데이트하면 이 프로그램이"
                             " 재시작되고 서버 콘솔 연결이 끊깁니다.\n"
                             "(서버 프로세스는 계속 실행되지만 제어가 안 됩니다)")
-                if not messagebox.askyesno("업데이트", msg):
+                # messagebox는 UI 스레드에서만 띄우고 답을 기다린다
+                answer = {}
+                asked = threading.Event()
+
+                def _ask():
+                    try:
+                        answer["yes"] = messagebox.askyesno("업데이트", msg)
+                    finally:
+                        asked.set()
+
+                self._ui_call(_ask)
+                asked.wait()
+                if not answer.get("yes"):
                     return
                 self.busy = True
                 self._show_progress(True)
@@ -1401,7 +1518,8 @@ def run_gui():
                     progress_cb=lambda d, t: self._set_progress(d, t))
                 self.log("[업데이트] 교체 스크립트 실행. 프로그램을 종료합니다.",
                          "system")
-                self.root.after(500, self.root.destroy)
+                self._ui_call(
+                    lambda: self.root.after(500, self.root.destroy))
             except Exception as e:
                 self.log(f"[업데이트 실패] {e}", "error")
             finally:
@@ -1416,13 +1534,17 @@ def run_gui():
                     self.progress["value"] = 0
                 else:
                     self.progress.pack_forget()
-            self.root.after(0, _do)
+            self._ui_call(_do)
 
         def _set_progress(self, done, total):
-            if total:
-                pct = done * 100 / total
-                self.root.after(
-                    0, lambda: self.progress.configure(value=pct))
+            if not total:
+                return
+            now = time.monotonic()
+            if now - self._last_progress_at < 0.1 and done < total:
+                return  # 청크마다 UI 이벤트를 쌓지 않게 스로틀
+            self._last_progress_at = now
+            pct = done * 100 / total
+            self._ui_call(lambda: self.progress.configure(value=pct))
 
         # ---------- 주기 작업 ----------
         def _tick(self):
@@ -1443,11 +1565,7 @@ def run_gui():
                     and now - self.last_tps_poll >= poll:
                 self.last_tps_poll = now
                 self.suppress_tps_until = now + 5
-                try:
-                    self.proc.stdin.write("forge tps\n")
-                    self.proc.stdin.flush()
-                except Exception:
-                    pass
+                self._write_stdin("forge tps")
             # 자동 백업
             hours = float(self.cfg.get("auto_backup_hours", 0) or 0)
             if hours and not self.busy \
@@ -1476,6 +1594,44 @@ def run_gui():
             self._refresh_monitor(now)
             self.root.after(1000, self._tick)
 
+        def _monitor_worker(self):
+            proc_objs = {}
+            while True:
+                time.sleep(2)
+                if not psutil:
+                    continue
+                cache = {}
+                try:
+                    vm = psutil.virtual_memory()
+                    cache["sys_ram"] = (vm.used, vm.total, vm.percent)
+                except Exception:
+                    pass
+                proc = self.proc
+                if proc is not None and proc.poll() is None:
+                    try:
+                        parent = proc_objs.get(proc.pid)
+                        if parent is None:
+                            parent = psutil.Process(proc.pid)
+                            proc_objs = {proc.pid: parent}
+                        procs = [parent] + parent.children(recursive=True)
+                        rss = 0
+                        cpu = 0.0
+                        for x in procs:
+                            try:
+                                if not x.is_running():
+                                    continue
+                                rss += x.memory_info().rss
+                                # 같은 Process 객체 재사용이라 interval=None
+                                # 이어도 직전 호출 이후 사용률이 나온다
+                                cpu += x.cpu_percent(interval=None)
+                            except Exception:
+                                pass
+                        cache["server_ram"] = rss
+                        cache["server_cpu"] = cpu
+                    except Exception:
+                        pass
+                self._monitor_cache = cache
+
         def _refresh_monitor(self, now):
             uptime = fmt_uptime(now - self.started_at) \
                 if self.started_at else "-"
@@ -1491,27 +1647,21 @@ def run_gui():
                 self.player_list.delete(0, "end")
                 for n in names:
                     self.player_list.insert("end", n)
-            # RAM/CPU
+            # RAM/CPU는 작업 스레드가 수집한 캐시만 읽는다.
+            # psutil children(recursive=True)는 전체 프로세스를 열거해
+            # UI 스레드에서 매초 부르면 창이 버벅이거나 얼 수 있다.
             lines = [f"상태: {self.state}", f"업타임: {uptime}",
                      f"TPS: {tps_txt}"
                      + (f" (tick {self.tick_ms:.1f}ms)"
                         if self.tick_ms is not None else "")]
-            if psutil and self.proc and self.proc.poll() is None:
-                try:
-                    p = psutil.Process(self.proc.pid)
-                    procs = [p] + p.children(recursive=True)
-                    rss = sum(x.memory_info().rss for x in procs
-                              if x.is_running())
-                    cpu = sum(x.cpu_percent(interval=None) for x in procs
-                              if x.is_running())
-                    lines.append(f"서버 RAM: {human_bytes(rss)}")
-                    lines.append(f"서버 CPU: {cpu:.0f}%")
-                except Exception:
-                    pass
-            if psutil:
-                vm = psutil.virtual_memory()
-                lines.append(f"시스템 RAM: {human_bytes(vm.used)} / "
-                             f"{human_bytes(vm.total)} ({vm.percent:.0f}%)")
+            cache = self._monitor_cache
+            if cache.get("server_ram") is not None:
+                lines.append(f"서버 RAM: {human_bytes(cache['server_ram'])}")
+                lines.append(f"서버 CPU: {cache.get('server_cpu', 0):.0f}%")
+            if cache.get("sys_ram"):
+                used, total, pct = cache["sys_ram"]
+                lines.append(f"시스템 RAM: {human_bytes(used)} / "
+                             f"{human_bytes(total)} ({pct:.0f}%)")
             if self.cfg.get("last_pack_version"):
                 lines.append(f"모드팩 버전: {self.cfg['last_pack_version']}")
             self.monitor_var.set("\n".join(lines))
