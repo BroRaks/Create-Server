@@ -41,20 +41,30 @@ Java 21이 필요합니다 (서버 실행용). 프로그램 자체는 별도 설
 - BroRaks/Create 최신 릴리스의 `pack.zip`을 받아 서버 폴더에
   `mods` / `config` / `kubejs` / `defaultconfigs`를 동기화합니다.
 - 기존 `mods`는 교체 전에 `_mods_backup_<시각>` 폴더로 백업합니다 (설정에서 끄기 가능).
-- **클라이언트 전용 모드는 자동으로 비활성화**합니다. 삭제가 아니라
-  `.jar.disabled`로 이름만 바꿔서 되돌릴 수 있습니다. 판정 방식:
-  - 각 jar의 `META-INF/neoforge.mods.toml`(또는 `mods.toml`)을 읽어
-    modId가 알려진 클라이언트 전용 목록(FancyMenu, Sodium, Iris, Xaero 등)에
-    있으면 비활성화
-  - Fabric 모드(`fabric.mod.json`)의 `environment`가 `"client"`면 비활성화
-    (Sinytra Connector로 들어간 Fabric 모드 대응)
+- **전용 서버 시작을 막는 모드만 자동으로 비활성화**합니다. 삭제가 아니라
+  `.jar.disabled`로 이름만 바꿔서 되돌릴 수 있습니다. 추측으로 빼지 않고,
+  실제로 전용 서버를 켜서 확인한 것만 끕니다.
+  - 실측 (2026-12-14, Create 1.4.33 팩 모드 132개 → NeoForge 21.1.268
+    전용 서버 부팅): 아래 5개만 끄면 나머지 127개는 전부 켜진 상태로
+    서버가 정상 시작(`Done`)됩니다.
+    - `sodium` — 부트스트랩이 LWJGL 클래스를 찾다 `NoClassDefFoundError`
+    - `cwb` — 클라이언트 전용 클래스 로드 (`invalid dist DEDICATED_SERVER`)
+    - `wi_zoom` — 정적 초기화에서 `net/minecraft/client/Minecraft` 로드 시도
+    - `irisflw` (Iris Flywheel Compat) — 초기화에서 클라이언트 GUI 클래스 로드 시도
+    - `status-effect-bars` — 순수 Fabric 클라이언트 모드라 Connector가
+      서버에서 로드를 거부
+  - FancyMenu, Iris, EntityCulling, Xaero 월드맵/미니맵,
+    unified-xaero-worldmap 등 나머지는 서버에서 켜져 있어도 시작을
+    막지 않으므로 **빼지 않습니다**.
+  - 판정 방식: 각 jar의 `META-INF/neoforge.mods.toml`(또는 `mods.toml`)을
+    읽어 modId가 위 실측 목록에 있으면 비활성화합니다. 순수 Fabric jar
+    (`fabric.mod.json`만 있는 경우)의 `environment`가 `"client"`여도
+    비활성화합니다 (NeoForge 메타데이터가 같이 있는 듀얼 로더 jar는
+    서버에서 정상 로드되므로 제외).
   - 설정의 **수동 제외 패턴**에 걸리면 비활성화, **강제 포함 패턴**에 걸리면
     무조건 유지 (강제 포함이 우선)
   - 파일명 패턴만 비슷하거나 의존성 side가 전부 CLIENT인 등 판정이 애매하면
     **비활성화하지 않고** 결과 화면에 목록으로만 알려줍니다.
-- JEI는 서버에 있어도 무해하고 레시피 동기화에 쓰이므로 제외하지 않습니다.
-  ModernFix, FerriteCore, AppleSkin, Jade처럼 서버에서도 동작하는 모드도
-  자동 제외 대상이 아닙니다.
 
 ### 자가 업데이트
 - 헤더의 **업데이트 확인** 버튼으로 이 레포의 최신 릴리스를 확인합니다.
