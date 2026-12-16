@@ -86,12 +86,16 @@ CONFIG_PATH = os.path.join(app_dir(), "config.json")
 # 전용 서버에 전부 넣고 부팅해 확인했다. 아래 5개만 끄면 Done 도달.
 # FancyMenu, Iris, EntityCulling, Xaero 계열 등 나머지는 전부 켜진
 # 상태로 서버가 정상 시작되므로 빼지 않는다.
+# 2026-12-16 추가: Epic Fight Auto Combat(클라이언트 전용)도 전용
+# 서버 부팅 크래시를 실측 확인했다. Epic Fight 본체(epic-fight-*.jar)는
+# 서버 모드라 켜진 상태로 Done 도달 — 패턴이 본체를 잡지 않게 주의.
 DEFAULT_EXCLUDE_PATTERNS = [
     "sodium-*.jar",
     "cwb-*.jar",
     "wi-zoom-*.jar",
     "iris-flywheel-compat-*.jar",
     "status-effect-bars-*.jar",
+    "epic-fight-auto-combat-*.jar",
 ]
 
 DEFAULT_CONFIG = {
@@ -621,6 +625,11 @@ def download_file(url, dest, progress_cb=None, timeout=60):
 # 하나씩 비활성화했다. 아래 5개만 끄면 나머지 127개(FancyMenu, Iris,
 # EntityCulling, Xaero 월드맵/미니맵/unified-xaero-worldmap 등 포함)는
 # 전부 켜진 상태로 서버가 Done까지 정상 시작된다.
+# 2026-12-16 추가 실측: Epic Fight 21.17.3.1 본체는 켜진 상태로 Done
+# 도달(CuriosCompat 자동 로드). Auto Combat 1.1.1은 클라이언트 전용이라
+# 서버에서 net/minecraft/client/player/LocalPlayer 로드를 시도해
+# ModLoadingException(invalid dist DEDICATED_SERVER)으로 크래시 —
+# 아래 epicfightautocombat 만 끄고 본체 epicfight 는 켠다.
 SERVER_BLOCKING_MODIDS = {
     # SodiumWorkarounds 부트스트랩이 org.lwjgl.Version을 찾다
     # NoClassDefFoundError로 메인 스레드 종료
@@ -634,6 +643,9 @@ SERVER_BLOCKING_MODIDS = {
     # Fabric environment=client — Connector가 서버에서 로드 거부,
     # 모드 로딩 실패로 처리됨
     "status-effect-bars",
+    # Epic Fight Auto Combat — 클라이언트 전용. 전용 서버에서
+    # LocalPlayer 클래스 로드 시도로 ModLoadingException 크래시 (실측)
+    "epicfightautocombat",
 }
 
 
