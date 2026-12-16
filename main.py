@@ -32,7 +32,7 @@ import zipfile
 from datetime import datetime, timedelta
 
 APP_NAME = "Raks Create Server"
-APP_VERSION = "1.0.7"
+APP_VERSION = "1.0.8"
 UPDATE_REPO = "BroRaks/Create-Server"   # 자가 업데이트 확인 레포
 PACK_REPO = "BroRaks/Create"            # 모드팩(pack.zip) 레포
 ZIP_ASSET_NAME = "CreateServer.zip"     # onedir 배포 자산 (워크플로와 일치)
@@ -65,6 +65,53 @@ try:
     import psutil
 except Exception:
     psutil = None
+
+# ----------------------------------------------------------------------
+# 한글 인코딩
+# Windows에서 파이프로 연결된 Java 서버의 stdout은 콘솔 코드페이지
+# (한국어 Windows = CP949)로 나올 수 있다. 앱이 UTF-8로만 디코딩하면
+# 한글 로그/채팅이 깨지거나 사라진다. 그래서 (1) JVM에 UTF-8 출력을
+# 강제하고, (2) 그래도 CP949로 오는 줄은 바이트 단위로 폴백 디코딩한다.
+# ----------------------------------------------------------------------
+UTF8_JVM_ARGS = [
+    "-Dfile.encoding=UTF-8",
+    "-Dsun.stdout.encoding=UTF-8",
+    "-Dsun.stderr.encoding=UTF-8",
+    "-Dstdout.encoding=UTF-8",
+    "-Dstderr.encoding=UTF-8",
+    "-Dlog4j2.charset=UTF-8",
+]
+
+
+def decode_console_bytes(raw):
+    """서버/인스톨러 출력 한 줄(bytes)을 문자열로. UTF-8 우선, CP949 폴백."""
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        return raw
+    for enc in ("utf-8", "cp949"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", "replace")
+
+
+def utf8_java_env(base_env=None):
+    """run.bat/사용자 지정 명령처럼 JVM 인자를 직접 못 넣는 경우용 환경.
+
+    JAVA_TOOL_OPTIONS로 모든 java 실행에 UTF-8 인코딩을 강제한다.
+    이미 file.encoding이 지정돼 있으면 건드리지 않는다.
+    """
+    env = dict(os.environ if base_env is None else base_env)
+    existing = env.get("JAVA_TOOL_OPTIONS", "")
+    if "file.encoding" not in existing:
+        env["JAVA_TOOL_OPTIONS"] = (
+            (existing + " " if existing else "")
+            + " ".join(UTF8_JVM_ARGS))
+    # cmd.exe 자식 프로세스 코드페이지도 UTF-8로 (한글 경로/출력)
+    env.setdefault("PYTHONUTF8", "1")
+    return env
 
 
 # ----------------------------------------------------------------------
@@ -791,7 +838,7 @@ def build_launch_command(cfg):
         user_args = os.path.join(server_dir, "user_jvm_args.txt")
         if os.path.isfile(user_args):
             cmd.append("@user_jvm_args.txt")
-        cmd += [f"@{rel}", "nogui"]
+        cmd += UTF8_JVM_ARGS + [f"@{rel}", "nogui"]
         return cmd
 
     def jar_cmd():
@@ -805,7 +852,8 @@ def build_launch_command(cfg):
                 jar = cands[0]
             else:
                 return None
-        return [java] + ram + extra + ["-jar", jar, "nogui"]
+        return ([java] + ram + extra + UTF8_JVM_ARGS
+                + ["-jar", jar, "nogui"])
 
     if mode == "custom":
         cmd = (cfg.get("custom_command") or "").strip()
@@ -1023,10 +1071,10 @@ def _run_installer(cmd, cwd, log_cb):
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     proc = subprocess.Popen(
         cmd, cwd=cwd, stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-        errors="replace", creationflags=creationflags)
-    for line in proc.stdout:
-        line = line.rstrip("\r\n")
+        stderr=subprocess.STDOUT, env=utf8_java_env(),
+        creationflags=creationflags)
+    for raw in proc.stdout:
+        line = decode_console_bytes(raw).rstrip("\r\n")
         if line:
             log_cb(line)
     return proc.wait()
@@ -2055,7 +2103,7 @@ def run_gui():
             nb.add(tab, text="콘솔")
             self.console = scrolledtext.ScrolledText(
                 tab, bg="#14171c", fg=FG, insertbackground=FG,
-                font=("Consolas", 10), wrap="word", state="disabled")
+                font=("Malgun Gothic", 10), wrap="word", state="disabled")
             self.console.pack(fill="both", expand=True)
             for tag, color in (("error", ERR), ("warn", WARN),
                                ("chat", CHAT), ("info", "#c9d1d9"),
@@ -2128,7 +2176,7 @@ def run_gui():
             ttk.Label(tab, text="월드 백업 목록",
                       font=("Malgun Gothic", 11, "bold")).pack(anchor="w")
             self.backup_list = tk.Listbox(
-                tab, bg="#14171c", fg=FG, font=("Consolas", 10),
+                tab, bg="#14171c", fg=FG, font=("Malgun Gothic", 10),
                 borderwidth=0, highlightthickness=0)
             self.backup_list.pack(fill="both", expand=True, pady=6)
             row = ttk.Frame(tab)
@@ -2195,7 +2243,7 @@ def run_gui():
                       ).grid(row=r + 2, column=0, sticky="nw", pady=4)
             self.exclude_text = scrolledtext.ScrolledText(
                 tab, height=4, bg=PANEL, fg=FG, insertbackground=FG,
-                font=("Consolas", 10))
+                font=("Malgun Gothic", 10))
             self.exclude_text.grid(row=r + 2, column=1, sticky="ew", pady=4,
                                    padx=6)
             self.exclude_text.insert(
@@ -2204,7 +2252,7 @@ def run_gui():
                 row=r + 3, column=0, sticky="nw", pady=4)
             self.include_text = scrolledtext.ScrolledText(
                 tab, height=3, bg=PANEL, fg=FG, insertbackground=FG,
-                font=("Consolas", 10))
+                font=("Malgun Gothic", 10))
             self.include_text.grid(row=r + 3, column=1, sticky="ew", pady=4,
                                    padx=6)
             self.include_text.insert(
@@ -2423,7 +2471,7 @@ def run_gui():
                 if cmd is None:
                     return
                 try:
-                    proc.stdin.write(cmd + "\n")
+                    proc.stdin.write((cmd + "\n").encode("utf-8"))
                     proc.stdin.flush()
                 except Exception as e:
                     self.log(f"[명령 실패] {e}", "error")
@@ -2575,11 +2623,13 @@ def run_gui():
                 if sys.platform == "win32":
                     creationflags = getattr(
                         subprocess, "CREATE_NO_WINDOW", 0)
+                # 바이너리로 받아 줄마다 UTF-8/CP949 폴백 디코딩한다.
+                # text+utf-8 고정 디코딩은 CP949로 오는 한글을 깨뜨린다.
                 self.proc = subprocess.Popen(
                     cmd, cwd=cfg["server_dir"],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT, text=True,
-                    encoding="utf-8", errors="replace", bufsize=1,
+                    stderr=subprocess.STDOUT, bufsize=0,
+                    env=utf8_java_env(),
                     shell=isinstance(cmd, str),
                     creationflags=creationflags)
             except Exception as e:
@@ -2600,8 +2650,8 @@ def run_gui():
         def _reader(self):
             proc = self.proc
             try:
-                for line in proc.stdout:
-                    line = line.rstrip("\r\n")
+                for raw in proc.stdout:
+                    line = decode_console_bytes(raw).rstrip("\r\n")
                     self._handle_server_line(line)
             except Exception:
                 pass
