@@ -479,6 +479,176 @@ def apply_server_properties_optimization(cfg):
         server_dir, optimized_server_properties(cfg))
 
 
+# ----------------------------------------------------------------------
+# FTB Chunks 월드 설정 강제 동기화
+# 팩 config/ftbchunks-world.snbt(클레임 128 / 포스로드 8)를 넣어도
+# <월드>/serverconfig/ftbchunks-world.snbt 가 이미 있으면 그쪽이
+# 우선해서, 인당 512/32 같은 옛 값이 그대로 남는다. 그래서 서버
+# 시작 직전 월드 쪽 파일의 아래 키만 팩 값으로 직접 맞춘다.
+# 나머지 줄/주석/순서는 보존하고, 바뀔 때만 .createserver.bak
+# 백업을 남긴다. config.json의 ftb_world_config_sync=false 로 끌
+# 수 있다(끄면 월드 파일을 손으로 고쳐야 한다).
+# ----------------------------------------------------------------------
+FTB_WORLD_TARGETS = (
+    # (섹션, 키, 값) 섹션 None = 최상위
+    (None, "location_mode_override", "true"),
+    (None, "long_range_tracker_interval", "40"),
+    ("claiming", "max_claimed_chunks", "128"),
+    ("claiming", "party_limit_mode", '"sum"'),
+    ("claiming", "hard_team_claim_limit", "512"),
+    ("force_loading", "max_force_loaded_chunks", "8"),
+    ("force_loading", "hard_team_force_limit", "32"),
+    ("force_loading", "force_load_mode", '"never"'),
+    ("force_loading", "max_idle_days_before_unforce", "14.0d"),
+    ("fake_players", "fake_players", '"allow"'),
+)
+
+
+def _ftb_level_name(server_dir):
+    level = "world"
+    try:
+        with open(os.path.join(server_dir, "server.properties"),
+                  encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.strip().startswith("level-name="):
+                    level = line.strip().split("=", 1)[1].strip() or level
+    except OSError:
+        pass
+    return level
+
+
+def _snbt_sections(lines):
+    """줄마다 소속 섹션 경로(tuple)와 섹션 닫는 줄 위치를 계산.
+
+    반환: (line_section, section_close) - line_section[i]는 i줄이
+    속한 섹션 경로, section_close[path]는 그 섹션을 닫는 '}' 줄
+    번호. 문자열/주석 안의 중괄호는 세지 않는다(단순 스캔)."""
+    line_section = []
+    section_close = {}
+    stack = []
+    root_seen = False
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        line_section.append(tuple(stack))
+        if stripped.startswith("#"):
+            continue
+        # 문자열 제거 후 중괄호만 본다
+        code = re.sub(r'"(?:[^"\\]|\\.)*"', '""', line)
+        m = re.match(r"\s*([A-Za-z0-9_.-]+)\s*:\s*\{", code)
+        if m and code.count("{") > code.count("}"):
+            stack.append(m.group(1))
+            continue
+        for ch in code:
+            if ch == "{":
+                if not root_seen and not stack:
+                    root_seen = True  # 최상위 { 는 섹션이 아니다
+                else:
+                    stack.append("")
+            elif ch == "}":
+                if stack:
+                    section_close[tuple(stack)] = i
+                    stack.pop()
+                else:
+                    section_close[()] = i  # 최상위 닫는 줄
+    return line_section, section_close
+
+
+def apply_ftb_world_config(server_dir):
+    """월드 serverconfig/ftbchunks-world.snbt의 팩 키만 맞춘다.
+
+    반환 dict: path, created, changed, changes[(키, 이전값|None, 새값)]
+    파일이 없으면 팩 값만 담은 파일로 새로 만든다(나머지는 FTB가
+    기본값으로 채운다)."""
+    level = _ftb_level_name(server_dir)
+    path = os.path.join(server_dir, level, "serverconfig",
+                        "ftbchunks-world.snbt")
+    created = not os.path.isfile(path)
+    if created:
+        lines = ["{"]
+        section = None
+        for sec, key, value in FTB_WORLD_TARGETS:
+            if sec != section:
+                if section is not None:
+                    lines.append("\t}")
+                section = sec
+                if sec is not None:
+                    lines.append(f"\t{sec}: {{")
+            indent = "\t\t" if sec else "\t"
+            lines.append(f"{indent}{key}: {value}")
+        if section is not None:
+            lines.append("\t}")
+        lines.append("}")
+        new_text = "\n".join(lines) + "\n"
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write(new_text)
+        os.replace(tmp, path)
+        return {"path": path, "created": True, "changed": True,
+                "changes": [(k, None, v) for _, k, v in FTB_WORLD_TARGETS]}
+
+    with open(path, "r", encoding="utf-8", errors="replace",
+              newline="") as f:
+        original = f.read()
+    lines = original.replace("\r\n", "\n").split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    changes = []
+    for sec, key, value in FTB_WORLD_TARGETS:
+        want = (sec,) if sec else ()
+        line_section, section_close = _snbt_sections(lines)
+        found = None
+        for i, line in enumerate(lines):
+            if line_section[i] != want:
+                continue
+            m = re.match(r"(\s*)" + re.escape(key) + r"\s*:\s*([^#\n]*?)\s*$",
+                         line)
+            if m:
+                found = (i, m.group(1), m.group(2).strip())
+                break
+        if found is not None:
+            i, indent, old = found
+            if old != value:
+                lines[i] = f"{indent}{key}: {value}"
+                changes.append((key, old, value))
+            continue
+        # 키가 없으면 섹션 안에 넣고, 섹션도 없으면 만들어 넣는다
+        changes.append((key, None, value))
+        if sec and (sec,) in section_close:
+            at = section_close[(sec,)]
+            lines.insert(at, f"\t\t{key}: {value}")
+        elif sec:
+            root_close = section_close.get((), len(lines))
+            lines[root_close:root_close] = [
+                f"\t{sec}: {{", f"\t\t{key}: {value}", "\t}"]
+        else:
+            root_close = section_close.get((), len(lines))
+            lines.insert(root_close, f"\t{key}: {value}")
+    new_text = "\n".join(lines) + "\n"
+    changed = new_text != original.replace("\r\n", "\n")
+    if changed:
+        shutil.copyfile(path, path + ".createserver.bak")
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write(new_text)
+        try:
+            shutil.copymode(path, tmp)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    return {"path": path, "created": False, "changed": changed,
+            "changes": changes}
+
+
+def apply_ftb_world_config_sync(cfg):
+    """설정이 켜져 있으면 FTB 월드 설정 동기화, 아니면 None."""
+    if not cfg.get("ftb_world_config_sync", True):
+        return None
+    server_dir = (cfg.get("server_dir") or "").strip()
+    if not server_dir or not os.path.isdir(server_dir):
+        return None
+    return apply_ftb_world_config(server_dir)
+
 DEFAULT_CONFIG = {
     "server_dir": "",
     "java_path": "java",
@@ -490,6 +660,7 @@ DEFAULT_CONFIG = {
     "extra_jvm_args": " ".join(aikar_jvm_args(16)),
     "aikar_flags": True,   # Aikar 최적화 + Xms=Xmx (설정에서 끌 수 있음)
     "view_distance_optimization": True,  # 시작 시 server.properties 최적화 직접 수정
+    "ftb_world_config_sync": True,  # 시작 시 월드 FTB 청크 설정을 팩 값(128/8)으로 맞춤
     "view_distance": OPTIMAL_VIEW_DISTANCE,            # 시야 거리 (청크)
     "simulation_distance": OPTIMAL_SIMULATION_DISTANCE,  # 시뮬레이션 거리 (청크)
     "max_players": OPTIMAL_MAX_PLAYERS,  # 최대 인원 (10명 + 여유 2)
@@ -3654,6 +3825,24 @@ def run_gui():
                            else ""), "system")
             except Exception as e:
                 self.log(f"[최적화] server.properties 수정 실패: {e}",
+                         "warn")
+            # FTB 청크 월드 설정(serverconfig)이 팩 설정을 덮으므로
+            # 시작 직전 팩 값(클레임 128/포스로드 8)으로 맞춘다.
+            try:
+                ftb = apply_ftb_world_config_sync(cfg)
+                if ftb:
+                    if ftb["changes"]:
+                        detail = ", ".join(
+                            f"{key} {old if old is not None else '없음'}"
+                            f" -> {new}"
+                            for key, old, new in ftb["changes"])
+                    else:
+                        detail = "변경 없음"
+                    self.log("[최적화] FTB 청크 월드 설정 " + detail
+                             + (" (파일 새로 만듦)" if ftb["created"]
+                                else ""), "system")
+            except Exception as e:
+                self.log(f"[최적화] FTB 청크 월드 설정 수정 실패: {e}",
                          "warn")
             try:
                 cmd, desc = build_launch_command(cfg)
