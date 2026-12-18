@@ -5,7 +5,8 @@ Raks Create Server — 서버 런처/모니터
 
 Minecraft 1.21.1 / NeoForge 모드팩 서버를 관리하는 GUI 프로그램.
 - 서버 시작/중지/재시작, 콘솔, 유저 채팅/유저 명령어만 따로 보는 탭,
-  유저 채팅 탭에서 [관리자] 메시지를 게임으로 전송, 플레이어/TPS/RAM 모니터링
+  유저 채팅 탭 오른쪽 접속 중 유저 리스트(실시간 갱신)와 [관리자] 메시지 전송,
+  플레이어/TPS/RAM 모니터링
 - 월드 백업(수동/간격/지정 시각 자동), 크래시 자동 재시작, 정기 재시작,
   TPS 저하 알림(연속 측정·쿨다운·회복 알림)
 - BroRaks/Create 모드팩(pack.zip) 동기화
@@ -34,7 +35,7 @@ import zipfile
 from datetime import datetime, timedelta
 
 APP_NAME = "Raks Create Server"
-APP_VERSION = "1.0.10"
+APP_VERSION = "1.0.9"
 UPDATE_REPO = "BroRaks/Create-Server"   # 자가 업데이트 확인 레포
 PACK_REPO = "BroRaks/Create"            # 모드팩(pack.zip) 레포
 ZIP_ASSET_NAME = "CreateServer.zip"     # onedir 배포 자산 (워크플로와 일치)
@@ -2575,6 +2576,10 @@ def run_gui():
             self.admin_chat_hist_idx = None
             # 유저 채팅/명령어 탭 상태 (kind -> 항목 목록/위젯 묶음)
             self._log_views = {}
+            # 유저 채팅 탭 오른쪽 접속 중 유저 리스트 위젯
+            # (_build_log_view_tab에서 채워진다)
+            self.chat_player_list = None
+            self.chat_player_count_var = None
             self.suppress_tps_until = 0
             self.pending_restart_at = None
             self.restart_reason = ""
@@ -2785,8 +2790,53 @@ def run_gui():
             ttk.Button(top, text="복사",
                        command=lambda k=kind: self._copy_log_view(k)
                        ).pack(side="right", padx=3)
+            # 본문: 왼쪽 채팅/명령어, 유저 채팅 탭만 오른쪽에
+            # 접속 중 유저 리스트를 고정 너비로 붙인다. 오른쪽 패널을
+            # 먼저 pack해야 창이 좁아져도 채팅 영역이 먼저 줄어든다.
+            body = ttk.Frame(tab)
+            body.pack(fill="both", expand=True)
+            if kind == "chat":
+                side = ttk.Frame(body, width=190, padding=(10, 0, 0, 0))
+                side.pack(side="right", fill="y")
+                side.pack_propagate(False)
+                head = ttk.Frame(side)
+                head.pack(fill="x", pady=(0, 6))
+                ttk.Label(head, text="접속 중 유저",
+                          font=("Malgun Gothic", 11, "bold")).pack(
+                              side="left")
+                self.chat_player_count_var = tk.StringVar(value="0명")
+                ttk.Label(head,
+                          textvariable=self.chat_player_count_var,
+                          style="Dim.TLabel").pack(side="right")
+                list_row = ttk.Frame(side)
+                list_row.pack(fill="both", expand=True)
+                player_scroll = ttk.Scrollbar(list_row,
+                                              orient="vertical")
+                player_scroll.pack(side="right", fill="y")
+                self.chat_player_list = tk.Listbox(
+                    list_row, bg="#14171c", fg=FG,
+                    font=("Malgun Gothic", 11), borderwidth=0,
+                    highlightthickness=0, activestyle="none",
+                    exportselection=False,
+                    selectbackground="#2e343f",
+                    yscrollcommand=player_scroll.set)
+                self.chat_player_list.pack(side="left", fill="both",
+                                           expand=True)
+                player_scroll.configure(
+                    command=self.chat_player_list.yview)
+                ttk.Button(side, text="목록 새로고침 (list)",
+                           command=lambda: self.send_command("list")
+                           ).pack(fill="x", pady=(6, 0))
+            main_col = ttk.Frame(body)
+            main_col.pack(side="left", fill="both", expand=True)
+            admin_row = None
+            if kind == "chat":
+                # 입력 행을 먼저 아래에 고정해야 채팅 텍스트의 요청
+                # 높이가 커도 입력칸이 화면 밖으로 밀리지 않는다.
+                admin_row = ttk.Frame(main_col)
+                admin_row.pack(side="bottom", fill="x", pady=(6, 0))
             text = scrolledtext.ScrolledText(
-                tab, bg="#14171c", fg=FG, insertbackground=FG,
+                main_col, bg="#14171c", fg=FG, insertbackground=FG,
                 font=("Malgun Gothic", 10), wrap="word", state="disabled")
             text.pack(fill="both", expand=True)
             text.tag_configure("time", foreground=DIM)
@@ -2798,9 +2848,8 @@ def run_gui():
             text.tag_configure("empty", foreground=DIM)
             if kind == "chat":
                 # 관리자 채팅 입력은 별도 탭을 만들지 않고 유저 채팅
-                # 탭 하단에 둔다. Enter/버튼으로 게임에 전송한다.
-                row = ttk.Frame(tab)
-                row.pack(fill="x", pady=(6, 0))
+                # 영역 하단에 둔다. Enter/버튼으로 게임에 전송한다.
+                row = admin_row
                 ttk.Label(row, text="[관리자]",
                           font=("Malgun Gothic", 10, "bold")).pack(
                               side="left", padx=(0, 6))
@@ -2827,6 +2876,34 @@ def run_gui():
             search_var.trace_add(
                 "write", lambda *_a, k=kind: self._render_log_view(k))
             self._render_log_view(kind)
+            if kind == "chat":
+                self._refresh_chat_player_list()
+
+        def _refresh_chat_player_list(self):
+            """유저 채팅 탭 오른쪽 접속 중 유저 리스트를 다시 그린다.
+
+            UI 스레드에서만 호출한다. self.players는 접속/퇴장/list
+            응답으로 갱신되며, 변경 시점(_handle_server_line)과
+            1초 틱(_refresh_monitor) 양쪽에서 여기로 들어온다.
+            내용이 같으면 위젯을 건드리지 않아 선택/스크롤이 유지된다.
+            """
+            lst = self.chat_player_list
+            if lst is None:
+                return
+            names = sorted(self.players)
+            shown = names if names else ["접속 중인 유저 없음"]
+            if list(lst.get(0, "end")) != shown:
+                lst.delete(0, "end")
+                for name in shown:
+                    lst.insert("end", name)
+                if not names:
+                    lst.itemconfig(0, foreground=DIM)
+            if self.chat_player_count_var is not None:
+                if self.max_players:
+                    self.chat_player_count_var.set(
+                        f"{len(names)} / {self.max_players}명")
+                else:
+                    self.chat_player_count_var.set(f"{len(names)}명")
 
         def _log_view_matches(self, view, entry):
             needle = view["search_var"].get().strip().lower()
@@ -3612,6 +3689,7 @@ def run_gui():
                 return
             self.started_at = time.time()
             self.players.clear()
+            self._refresh_chat_player_list()
             self.tps = None
             self.tps_alert.reset()
             self._set_state("starting")
@@ -3697,6 +3775,10 @@ def run_gui():
                 self.max_players = mx
                 if names or _cur == 0:
                     self.players = set(names)
+            if join or leave or lst:
+                # 리더 스레드라 UI 갱신은 ui_queue로 넘겨 즉시 반영
+                # (1초 틱의 _refresh_monitor도 같은 갱신을 한다)
+                self._ui_call(self._refresh_chat_player_list)
             if RE_DONE.search(line) and self.state == "starting":
                 self._ui_call(lambda: self._set_state("running"))
                 self.log("[서버] 시작 완료!", "system")
@@ -3713,6 +3795,7 @@ def run_gui():
             self.proc = None
             self.started_at = None
             self.players.clear()
+            self._refresh_chat_player_list()
             self.tps = None
             self.tps_alert.reset()
             self._set_state("stopped")
@@ -4388,6 +4471,8 @@ def run_gui():
                 self.player_list.delete(0, "end")
                 for n in names:
                     self.player_list.insert("end", n)
+            # 유저 채팅 탭 오른쪽 접속 중 유저 리스트도 같은 값으로
+            self._refresh_chat_player_list()
             # RAM/CPU는 작업 스레드가 수집한 캐시만 읽는다.
             # psutil children(recursive=True)는 전체 프로세스를 열거해
             # UI 스레드에서 매초 부르면 창이 버벅이거나 얼 수 있다.
