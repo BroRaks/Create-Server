@@ -850,6 +850,13 @@ RE_DONE = re.compile(r'Done \([0-9.]+s\)! For help, type "help"')
 RE_CHAT = re.compile(
     _LOG_PREFIX + r"(?:\[Not Secure\]\s*)?<(?P<name>[^>\n]{1,64})>\s"
     r"(?P<message>.*)$")
+# 이 팩의 커스텀 채팅(Profile_Server)은 바닐라 "<이름> 내용"이 아니라
+# "[칭호] 닉네임 : 내용" / "닉네임 : 내용"으로 server.tell 한다.
+# 그래서 위 정규식만으로는 유저 채팅 탭이 비어 있었다.
+RE_CHAT_CUSTOM = re.compile(
+    _LOG_PREFIX + r"(?P<name>(?:\[[^\]\n]{1,32}\]\s*)?[^:\[\]\n]{1,48}?)"
+    r"\s:\s(?P<message>.*)$")
+_CHAT_SYSTEM_NAMES = {"server", "[server]", "kubejs", "[kubejs]"}
 # 유저 명령어: 바닐라가 남기는 "이름 issued server command: /명령 ..." 줄.
 # 앱 콘솔에서 직접 친 명령("> ...")은 유저 명령어가 아니므로 넣지 않는다.
 RE_USER_COMMAND = re.compile(
@@ -868,11 +875,14 @@ def parse_chat_line(line):
     파티/귓속말 탭 입력은 패킷으로 가서 콘솔 로그에 남지 않으므로
     여기에도 안 뜬다 (/파티·/w 같은 명령 형태는 명령어 탭에 남는다).
     """
-    m = RE_CHAT.search(line)
+    m = RE_CHAT.search(line) or RE_CHAT_CUSTOM.search(line)
     if not m:
         return None
     name = m.group("name").strip()
-    if not name or name.lower() == "server":
+    if not name or name.lower() in _CHAT_SYSTEM_NAMES:
+        return None
+    # 시스템 안내문 오탐 방지: 이름에 문장 부호가 있거나 너무 길면 제외
+    if any(c in name for c in ".!?/\\") or len(name.split()) > 4:
         return None
     return {"kind": "chat", "time": m.group("time") or "",
             "name": name, "text": m.group("message")}
