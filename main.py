@@ -234,8 +234,8 @@ def heap_gb_of(cfg):
             return max(1, min(64, int(cfg.get(key, default))))
         except (TypeError, ValueError):
             return default
-    ram_min = _gb("ram_min_gb", 8)
-    ram_max = _gb("ram_max_gb", 8)
+    ram_min = _gb("ram_min_gb", 16)
+    ram_max = _gb("ram_max_gb", 16)
     if cfg.get("aikar_flags", True):
         heap = max(ram_min, ram_max)
         return heap, heap
@@ -248,9 +248,9 @@ DEFAULT_CONFIG = {
     "launch_mode": "auto",          # auto | win_args | jar | bat | custom
     "jar_file": "",                 # launch_mode=jar 일 때 (서버 폴더 기준 상대경로 가능)
     "custom_command": "",           # launch_mode=custom 일 때 전체 명령
-    "ram_min_gb": 8,
-    "ram_max_gb": 8,
-    "extra_jvm_args": " ".join(aikar_jvm_args(8)),
+    "ram_min_gb": 16,   # 10명+Create 기준 기본 힙 (128GB PC에서도 16GB면 충분, 그 이상은 GC만 길어짐)
+    "ram_max_gb": 16,
+    "extra_jvm_args": " ".join(aikar_jvm_args(16)),
     "aikar_flags": True,   # Aikar 최적화 + Xms=Xmx (설정에서 끌 수 있음)
     "auto_restart_crash": True,
     "auto_restart_delay_sec": 10,
