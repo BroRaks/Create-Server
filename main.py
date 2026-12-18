@@ -243,46 +243,161 @@ def heap_gb_of(cfg):
 
 
 # ----------------------------------------------------------------------
-# server.properties 시야/시뮬레이션 거리 최적화
+# server.properties 최적화
 # 5600X + RAM 128GB(힙 16GB) + 10명 + Create 모드팩 기준.
-# 바닐라 기본값은 둘 다 10 (플레이어당 21x21=441청크 로드/틱).
-# - view-distance 8: 17x17=289청크(-35%). 128블록까지 보이므로
-#   체감 시야는 유지하면서 청크 전송/로딩 부하를 줄인다.
-# - simulation-distance 6: 13x13=169청크만 틱(-62%). Create 기계/
-#   몹/레드스톤 틱이 서버 CPU의 주 부하라 여기가 핵심이다.
-#   96블록 반경 안 공장은 그대로 돌고, 포스로드 청크는 거리와
-#   무관하게 틱하므로 FTB 포스로드 공장은 영향받지 않는다.
-# 서버 시작 직전 server_dir/server.properties의 두 키만 직접
-# 고친다. 나머지 줄/주석/순서는 그대로 보존하고, 바뀌는 경우에만
+# 서버 시작 직전 server_dir/server.properties의 아래 키만 직접 고친다.
+# 나머지 줄/주석/순서는 그대로 보존하고, 바뀌는 경우에만
 # server.properties.createserver.bak 백업을 남긴다.
-# 설정 탭에서 값 변경/끄기 가능.
+# 설정 탭 체크박스로 전체를 끌 수 있고, 개별 값은 config.json에서
+# 바꿀 수 있다(view_distance, simulation_distance, max_players,
+# network_compression_threshold, entity_broadcast_range_percentage,
+# max_tick_time, sync_chunk_writes, region_file_compression).
+# 켜진 상태에선 server.properties를 손으로 고쳐도 다음 시작 때
+# 설정값으로 덮이므로, 바꾸려면 설정 탭/config.json에서 바꿔야 한다.
+#
+# 값 근거 (바닐라 기본 -> 적용):
+# - view-distance 10 -> 8: 21x21=441청크 -> 17x17=289청크(-35%).
+#   128블록까지 보이므로 체감 시야는 유지하면서 청크 전송/로딩
+#   부하를 줄인다.
+# - simulation-distance 10 -> 6: 441청크 틱 -> 13x13=169청크(-62%).
+#   Create 기계/몹/레드스톤 틱이 서버 CPU의 주 부하라 여기가
+#   핵심이다. 96블록 반경 안 공장은 그대로 돌고, 포스로드 청크는
+#   거리와 무관하게 틱하므로 FTB 포스로드 공장은 영향받지 않는다.
+# - network-compression-threshold 256 -> 512: 512바이트 미만 패킷은
+#   압축하지 않아 압축 CPU를 아낀다. 대역폭은 소폭 늘지만 10명
+#   규모에선 CPU가 병목이다. -1(압축 끔)은 인터넷 접속자 대역폭이
+#   폭증할 수 있어 쓰지 않고, 설정값이 0 이하면 기본값으로 되돌린다.
+# - entity-broadcast-range-percentage 100 -> 80: 엔티티 위치 전송
+#   부하 감소. [게임플레이 영향] 몹/기계 엔티티가 보이는 거리가
+#   약 20% 짧아진다.
+# - max-tick-time 60000 유지(강제): 워치독을 끄지 않는다. 틱이
+#   60초 넘게 멈추면 서버를 강제 종료해 크래시 자동 재시작이 걸리게
+#   하는 안전장치라, 최적화라는 이유로 -1(끔)로 두면 행이 영원히
+#   안 풀린다. 설정값도 60000~300000으로 제한한다(60초 미만은
+#   무거운 청크 생성/모드 작업에도 서버가 죽을 수 있다).
+# - sync-chunk-writes true -> false: 청크 저장을 비동기로 돌려 저장
+#   스파이크를 없앤다. [위험] 크래시/정전 시 최근 청크 저장 유실·
+#   손상 가능성이 조금 늘어난다. 월드 백업이 전제이며, 불안하면
+#   설정 탭 체크박스로 다시 켤 수 있다.
+# - max-players 20 -> 12: 10명 + 여유 2. 상한 자체가 성능을 먹진
+#   않지만 과접속으로 인한 과부하를 막는다. [영향] 13번째부터
+#   접속 불가(설정 탭에서 변경 가능).
+# - region-file-compression deflate -> lz4: 청크 압축/해제가 훨씬
+#   빨라 저장·로딩 CPU가 준다. 파일 크기는 소폭 증가한다. 서버는
+#   청크마다 저장된 압축 방식을 읽으므로 기존 월드와 섞여도 되고
+#   되돌릴 수도 있다. [주의] 일부 외부 월드 편집 도구는 lz4 청크를
+#   못 읽을 수 있다.
+#
+# 건드리지 않는 것: 난이도/게임모드/pvp/스폰/스폰보호/allow-flight/
+# player-idle-timeout/max-chained-neighbor-updates 등 게임플레이를
+# 바꾸는 항목, online-mode/white-list/권한 등 보안 항목,
+# enable-rcon/query/command-block 등 다른 도구가 쓸 수 있는 항목,
+# rate-limit(모드 패킷 오탐으로 킥될 위험).
 # ----------------------------------------------------------------------
 OPTIMAL_VIEW_DISTANCE = 8
 OPTIMAL_SIMULATION_DISTANCE = 6
+OPTIMAL_MAX_PLAYERS = 12
+OPTIMAL_NETWORK_COMPRESSION_THRESHOLD = 512
+OPTIMAL_ENTITY_BROADCAST_RANGE_PERCENTAGE = 80
+OPTIMAL_MAX_TICK_TIME = 60000
+OPTIMAL_SYNC_CHUNK_WRITES = False
+OPTIMAL_REGION_FILE_COMPRESSION = "lz4"
+_REGION_FILE_COMPRESSIONS = ("deflate", "gzip", "none", "lz4")
 
 
-def _clamp_distance(value, default):
+def _clamp_int(value, default, lo, hi):
     try:
-        return max(2, min(32, int(float(value))))
+        return max(lo, min(hi, int(float(value))))
     except (TypeError, ValueError):
         return default
 
 
-def apply_view_simulation_distances(server_dir, view_distance,
-                                    simulation_distance):
-    """server.properties의 view/simulation-distance만 직접 수정.
+def _clamp_distance(value, default):
+    return _clamp_int(value, default, 2, 32)
 
-    반환 dict: path, created, changed, old_view, old_sim, view, sim.
-    파일이 없으면 두 키만 담은 파일로 새로 만든다(나머지 항목은
+
+def _valid_bool(value, default):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("true", "1", "yes", "on"):
+            return True
+        if text in ("false", "0", "no", "off"):
+            return False
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return default
+
+
+def _valid_region_file_compression(value):
+    text = str(value or "").strip().lower()
+    if text in _REGION_FILE_COMPRESSIONS:
+        return text
+    return OPTIMAL_REGION_FILE_COMPRESSION
+
+
+def optimized_server_properties(cfg):
+    """적용할 server.properties 키 -> 값(문자열) 순서 dict.
+
+    config.json 값이 이상하면 항목별 기본값/안전 범위로 되돌린다.
+    특히 network-compression-threshold 0 이하(압축 끔)와
+    max-tick-time 60000 미만(워치독 끔/과민)은 허용하지 않는다.
+    """
+    cfg = cfg or {}
+    try:
+        compression = int(float(cfg.get(
+            "network_compression_threshold",
+            OPTIMAL_NETWORK_COMPRESSION_THRESHOLD)))
+    except (TypeError, ValueError):
+        compression = OPTIMAL_NETWORK_COMPRESSION_THRESHOLD
+    if compression <= 0:
+        compression = OPTIMAL_NETWORK_COMPRESSION_THRESHOLD
+    sync_writes = _valid_bool(
+        cfg.get("sync_chunk_writes", OPTIMAL_SYNC_CHUNK_WRITES),
+        OPTIMAL_SYNC_CHUNK_WRITES)
+    return {
+        "view-distance": str(_clamp_distance(
+            cfg.get("view_distance", OPTIMAL_VIEW_DISTANCE),
+            OPTIMAL_VIEW_DISTANCE)),
+        "simulation-distance": str(_clamp_distance(
+            cfg.get("simulation_distance",
+                    OPTIMAL_SIMULATION_DISTANCE),
+            OPTIMAL_SIMULATION_DISTANCE)),
+        "network-compression-threshold": str(_clamp_int(
+            compression, OPTIMAL_NETWORK_COMPRESSION_THRESHOLD,
+            64, 4096)),
+        "entity-broadcast-range-percentage": str(_clamp_int(
+            cfg.get("entity_broadcast_range_percentage",
+                    OPTIMAL_ENTITY_BROADCAST_RANGE_PERCENTAGE),
+            OPTIMAL_ENTITY_BROADCAST_RANGE_PERCENTAGE, 10, 200)),
+        "max-tick-time": str(_clamp_int(
+            cfg.get("max_tick_time", OPTIMAL_MAX_TICK_TIME),
+            OPTIMAL_MAX_TICK_TIME, OPTIMAL_MAX_TICK_TIME, 300000)),
+        "sync-chunk-writes": "true" if sync_writes else "false",
+        "max-players": str(_clamp_int(
+            cfg.get("max_players", OPTIMAL_MAX_PLAYERS),
+            OPTIMAL_MAX_PLAYERS, 1, 100)),
+        "region-file-compression": _valid_region_file_compression(
+            cfg.get("region_file_compression",
+                    OPTIMAL_REGION_FILE_COMPRESSION)),
+    }
+
+
+def apply_server_properties_values(server_dir, targets):
+    """server.properties의 targets 키만 직접 수정.
+
+    반환 dict: path, created, changed, old{키:이전값|None},
+    values{키:적용값}, changes[(키, 이전값|None, 적용값), ...],
+    old_view, old_sim, view, sim(하위 호환).
+    파일이 없으면 targets 키만 담은 파일로 새로 만든다(나머지 항목은
     서버가 기본값으로 채운다). 중복 키는 첫 줄만 남기고 제거한다
     (Java properties는 마지막 값이 이기므로 중복을 남기면 안 된다).
+    이전값은 중복 중 마지막 값(실제로 적용되던 값)으로 기록한다.
     """
-    view = _clamp_distance(view_distance, OPTIMAL_VIEW_DISTANCE)
-    sim = _clamp_distance(simulation_distance,
-                          OPTIMAL_SIMULATION_DISTANCE)
+    targets = {str(k): str(v) for k, v in (targets or {}).items()}
     path = os.path.join(server_dir, "server.properties")
-    targets = {"view-distance": view, "simulation-distance": sim}
-    old = {"view-distance": None, "simulation-distance": None}
+    old = {key: None for key in targets}
     created = not os.path.isfile(path)
     lines = []
     if not created:
@@ -305,7 +420,7 @@ def apply_view_simulation_distances(server_dir, view_distance,
             seen.add(key)
             out.append(f"{key}={targets[key]}")
         # 중복 키 줄은 버린다
-    for key in ("view-distance", "simulation-distance"):
+    for key in targets:
         if key not in seen:
             out.append(f"{key}={targets[key]}")
     new_text = "\n".join(out) + "\n"
@@ -326,10 +441,28 @@ def apply_view_simulation_distances(server_dir, view_distance,
             except OSError:
                 pass
         os.replace(tmp, path)
+    changes = [(key, old[key], targets[key]) for key in targets
+               if old[key] != targets[key]]
     return {"path": path, "created": created, "changed": changed,
-            "old_view": old["view-distance"],
-            "old_sim": old["simulation-distance"],
-            "view": view, "sim": sim}
+            "old": old, "values": targets, "changes": changes,
+            "old_view": old.get("view-distance"),
+            "old_sim": old.get("simulation-distance"),
+            "view": targets.get("view-distance"),
+            "sim": targets.get("simulation-distance")}
+
+
+def apply_view_simulation_distances(server_dir, view_distance,
+                                    simulation_distance):
+    """server.properties의 view/simulation-distance만 직접 수정.
+
+    하위 호환용 래퍼. 반환 dict는 apply_server_properties_values와
+    같고 old_view/old_sim/view/sim도 포함한다.
+    """
+    view = _clamp_distance(view_distance, OPTIMAL_VIEW_DISTANCE)
+    sim = _clamp_distance(simulation_distance,
+                          OPTIMAL_SIMULATION_DISTANCE)
+    return apply_server_properties_values(server_dir, {
+        "view-distance": view, "simulation-distance": sim})
 
 
 def apply_server_properties_optimization(cfg):
@@ -339,10 +472,8 @@ def apply_server_properties_optimization(cfg):
     server_dir = (cfg.get("server_dir") or "").strip()
     if not server_dir or not os.path.isdir(server_dir):
         return None
-    return apply_view_simulation_distances(
-        server_dir,
-        cfg.get("view_distance", OPTIMAL_VIEW_DISTANCE),
-        cfg.get("simulation_distance", OPTIMAL_SIMULATION_DISTANCE))
+    return apply_server_properties_values(
+        server_dir, optimized_server_properties(cfg))
 
 
 DEFAULT_CONFIG = {
@@ -355,9 +486,18 @@ DEFAULT_CONFIG = {
     "ram_max_gb": 16,
     "extra_jvm_args": " ".join(aikar_jvm_args(16)),
     "aikar_flags": True,   # Aikar 최적화 + Xms=Xmx (설정에서 끌 수 있음)
-    "view_distance_optimization": True,  # 시작 시 server.properties 직접 수정
+    "view_distance_optimization": True,  # 시작 시 server.properties 최적화 직접 수정
     "view_distance": OPTIMAL_VIEW_DISTANCE,            # 시야 거리 (청크)
     "simulation_distance": OPTIMAL_SIMULATION_DISTANCE,  # 시뮬레이션 거리 (청크)
+    "max_players": OPTIMAL_MAX_PLAYERS,  # 최대 인원 (10명 + 여유 2)
+    "network_compression_threshold":
+        OPTIMAL_NETWORK_COMPRESSION_THRESHOLD,  # 패킷 압축 기준 (바이트)
+    "entity_broadcast_range_percentage":
+        OPTIMAL_ENTITY_BROADCAST_RANGE_PERCENTAGE,  # 엔티티 전송 거리 %
+    "max_tick_time": OPTIMAL_MAX_TICK_TIME,  # 워치독 (ms, 60000 미만 불가)
+    "sync_chunk_writes": OPTIMAL_SYNC_CHUNK_WRITES,  # 청크 동기 쓰기
+    "region_file_compression":
+        OPTIMAL_REGION_FILE_COMPRESSION,  # 청크 파일 압축 방식
     "auto_restart_crash": True,
     "auto_restart_delay_sec": 10,
     "scheduled_restart_time": "",   # "04:00" 형식, 비우면 끔
@@ -2421,6 +2561,7 @@ def run_gui():
                 ("view_distance", "시야 거리 view-distance (청크)", "entry"),
                 ("simulation_distance",
                  "시뮬레이션 거리 simulation-distance (청크)", "entry"),
+                ("max_players", "최대 인원 max-players (명)", "entry"),
                 ("auto_restart_delay_sec", "크래시 재시작 대기 (초)", "entry"),
                 ("scheduled_restart_time", "정기 재시작 시각 (HH:MM, 비우면 끔)",
                  "entry"),
@@ -2466,38 +2607,49 @@ def run_gui():
                                         True)))
             ttk.Checkbutton(
                 tab,
-                text="시작 시 server.properties 시야/시뮬레이션 거리 적용",
+                text="시작 시 server.properties 최적화 적용",
                 variable=self.var_view_opt).grid(
                     row=r + 3, column=1, sticky="w", pady=2)
+            self.var_sync_chunk_writes = tk.BooleanVar(
+                value=_valid_bool(
+                    self.cfg.get("sync_chunk_writes",
+                                 OPTIMAL_SYNC_CHUNK_WRITES),
+                    OPTIMAL_SYNC_CHUNK_WRITES))
+            ttk.Checkbutton(
+                tab,
+                text="청크 동기 쓰기 sync-chunk-writes "
+                     "(끄면 빠르지만 크래시 시 저장 유실 위험)",
+                variable=self.var_sync_chunk_writes).grid(
+                    row=r + 4, column=1, sticky="w", pady=2)
             ttk.Label(tab, text="수동 제외 패턴 (한 줄에 하나, 예: *sodium*)"
-                      ).grid(row=r + 4, column=0, sticky="nw", pady=4)
+                      ).grid(row=r + 5, column=0, sticky="nw", pady=4)
             self.exclude_text = scrolledtext.ScrolledText(
                 tab, height=4, bg=PANEL, fg=FG, insertbackground=FG,
                 font=("Malgun Gothic", 10))
-            self.exclude_text.grid(row=r + 4, column=1, sticky="ew", pady=4,
+            self.exclude_text.grid(row=r + 5, column=1, sticky="ew", pady=4,
                                    padx=6)
             self.exclude_text.insert(
                 "1.0", "\n".join(self.cfg.get("sync_exclude_patterns") or []))
             ttk.Label(tab, text="강제 포함 패턴 (제외보다 우선)").grid(
-                row=r + 5, column=0, sticky="nw", pady=4)
+                row=r + 6, column=0, sticky="nw", pady=4)
             self.include_text = scrolledtext.ScrolledText(
                 tab, height=3, bg=PANEL, fg=FG, insertbackground=FG,
                 font=("Malgun Gothic", 10))
-            self.include_text.grid(row=r + 5, column=1, sticky="ew", pady=4,
+            self.include_text.grid(row=r + 6, column=1, sticky="ew", pady=4,
                                    padx=6)
             self.include_text.insert(
                 "1.0", "\n".join(self.cfg.get("force_include_patterns") or []))
             ttk.Button(tab, text="설정 저장", style="Accent.TButton",
                        command=self.on_save_settings).grid(
-                           row=r + 6, column=1, sticky="w", pady=8)
+                           row=r + 7, column=1, sticky="w", pady=8)
             ttk.Label(tab, text="설치된 NeoForge").grid(
-                row=r + 7, column=0, sticky="w", pady=2)
+                row=r + 8, column=0, sticky="w", pady=2)
             self.neoforge_var = tk.StringVar(value="확인 중...")
             ttk.Label(tab, textvariable=self.neoforge_var).grid(
-                row=r + 7, column=1, sticky="w", pady=2, padx=6)
+                row=r + 8, column=1, sticky="w", pady=2, padx=6)
             ttk.Button(tab, text="NeoForge 업데이트",
                        command=self.on_neoforge_update).grid(
-                           row=r + 7, column=2, pady=2)
+                           row=r + 8, column=2, pady=2)
             self._refresh_neoforge_label()
 
         def _browse(self, key, kind):
@@ -2517,7 +2669,7 @@ def run_gui():
                 if key in ("ram_min_gb", "ram_max_gb",
                            "auto_restart_delay_sec", "backup_keep",
                            "tps_poll_sec", "view_distance",
-                           "simulation_distance"):
+                           "simulation_distance", "max_players"):
                     try:
                         val = int(float(val))
                     except ValueError:
@@ -2536,8 +2688,12 @@ def run_gui():
             cfg["simulation_distance"] = _clamp_distance(
                 cfg.get("simulation_distance"),
                 OPTIMAL_SIMULATION_DISTANCE)
+            cfg["max_players"] = _clamp_int(
+                cfg.get("max_players"), OPTIMAL_MAX_PLAYERS, 1, 100)
             cfg["view_distance_optimization"] = bool(
                 self.var_view_opt.get())
+            cfg["sync_chunk_writes"] = bool(
+                self.var_sync_chunk_writes.get())
             cfg["sync_exclude_patterns"] = [
                 ln.strip() for ln in
                 self.exclude_text.get("1.0", "end").splitlines() if ln.strip()]
@@ -2846,16 +3002,20 @@ def run_gui():
             self.pending_restart_at = None
             cfg = self.collect_settings()
             save_config(cfg)
-            # server.properties 시야/시뮬레이션 거리 직접 수정.
-            # 실패해도 서버 시작은 막지 않고 로그로만 알린다.
+            # server.properties 최적화 값 직접 수정. 바뀐 항목을
+            # 전부 로그로 알린다. 실패해도 서버 시작은 막지 않는다.
             try:
                 applied = apply_server_properties_optimization(cfg)
                 if applied:
+                    if applied["changes"]:
+                        detail = ", ".join(
+                            f"{key} {old if old is not None else '없음'}"
+                            f" -> {new}"
+                            for key, old, new in applied["changes"])
+                    else:
+                        detail = "변경 없음"
                     self.log(
-                        "[최적화] server.properties "
-                        f"view-distance {applied['old_view']} -> "
-                        f"{applied['view']}, simulation-distance "
-                        f"{applied['old_sim']} -> {applied['sim']}"
+                        "[최적화] server.properties " + detail
                         + (" (파일 새로 만듦)" if applied["created"]
                            else ""), "system")
             except Exception as e:
