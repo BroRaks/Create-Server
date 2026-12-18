@@ -32,7 +32,7 @@ import zipfile
 from datetime import datetime, timedelta
 
 APP_NAME = "Raks Create Server"
-APP_VERSION = "1.0.8"
+APP_VERSION = "1.0.9"
 UPDATE_REPO = "BroRaks/Create-Server"   # 자가 업데이트 확인 레포
 PACK_REPO = "BroRaks/Create"            # 모드팩(pack.zip) 레포
 ZIP_ASSET_NAME = "CreateServer.zip"     # onedir 배포 자산 (워크플로와 일치)
@@ -97,7 +97,7 @@ def decode_console_bytes(raw):
     return raw.decode("utf-8", "replace")
 
 
-def utf8_java_env(base_env=None):
+def utf8_java_env(base_env=None, extra_jvm_args=None):
     """run.bat/사용자 지정 명령처럼 JVM 인자를 직접 못 넣는 경우용 환경.
 
     JAVA_TOOL_OPTIONS로 모든 java 실행에 UTF-8 인코딩을 강제한다.
@@ -105,10 +105,16 @@ def utf8_java_env(base_env=None):
     """
     env = dict(os.environ if base_env is None else base_env)
     existing = env.get("JAVA_TOOL_OPTIONS", "")
+    parts = [existing] if existing else []
     if "file.encoding" not in existing:
-        env["JAVA_TOOL_OPTIONS"] = (
-            (existing + " " if existing else "")
-            + " ".join(UTF8_JVM_ARGS))
+        parts += UTF8_JVM_ARGS
+    # run.bat 방식은 JVM 인자를 직접 못 넣으므로 여기로 전달한다.
+    # bat/user_jvm_args.txt에 같은 옵션이 있으면 그쪽(나중)이 우선한다.
+    for tok in (extra_jvm_args or []):
+        if tok not in existing:
+            parts.append(tok)
+    if parts:
+        env["JAVA_TOOL_OPTIONS"] = " ".join(parts)
     # cmd.exe 자식 프로세스 코드페이지도 UTF-8로 (한글 경로/출력)
     env.setdefault("PYTHONUTF8", "1")
     return env
@@ -145,15 +151,107 @@ DEFAULT_EXCLUDE_PATTERNS = [
     "epic-fight-auto-combat-*.jar",
 ]
 
+
+# ----------------------------------------------------------------------
+# JVM 최적화 (Aikar flags)
+# 마인크래프트 서버용으로 널리 검증된 G1GC 튜닝. 힙 12GB 이상이면
+# Aikar의 대용량 힙 변형(NewSize/RegionSize 등)을 쓴다.
+# 단, 같은 PC에서 클라이언트도 같이 돌리는 환경을 고려해
+# AlwaysPreTouch(힙 전체를 시작 시점에 강제로 점유)는 넣지 않는다.
+# Xms=Xmx로 힙 크기 변경 GC만 막고, 실제 페이지는 필요할 때 잡힌다.
+# PerfDisableSharedMem도 spark/jps 같은 모니터링을 막을 수 있어 제외.
+# ----------------------------------------------------------------------
+OLD_DEFAULT_EXTRA_JVM_ARGS = (
+    "-XX:+UseG1GC -XX:+ParallelRefProcEnabled -XX:MaxGCPauseMillis=200")
+
+_OTHER_GC_FLAGS = (
+    "-XX:+UseZGC", "-XX:+UseShenandoahGC", "-XX:+UseParallelGC",
+    "-XX:+UseSerialGC", "-XX:+UseEpsilonGC", "-XX:+UseConcMarkSweepGC")
+
+
+def aikar_jvm_args(heap_gb):
+    """힙 크기에 맞는 Aikar flags 목록 (Xms/Xmx는 별도)."""
+    if heap_gb >= 12:
+        new_size, max_new_size = 40, 50
+        region_size, reserve, ihop = "16M", 15, 20
+    else:
+        new_size, max_new_size = 30, 40
+        region_size, reserve, ihop = "8M", 20, 15
+    return [
+        "-XX:+UseG1GC",
+        "-XX:+ParallelRefProcEnabled",
+        "-XX:MaxGCPauseMillis=200",
+        "-XX:+UnlockExperimentalVMOptions",
+        "-XX:+DisableExplicitGC",
+        f"-XX:G1NewSizePercent={new_size}",
+        f"-XX:G1MaxNewSizePercent={max_new_size}",
+        f"-XX:G1HeapRegionSize={region_size}",
+        f"-XX:G1ReservePercent={reserve}",
+        "-XX:G1HeapWastePercent=5",
+        "-XX:G1MixedGCCountTarget=4",
+        f"-XX:InitiatingHeapOccupancyPercent={ihop}",
+        "-XX:G1MixedGCLiveThresholdPercent=90",
+        "-XX:G1RSetUpdatingPauseTimePercent=5",
+        "-XX:SurvivorRatio=32",
+        "-XX:MaxTenuringThreshold=1",
+        "-Dusing.aikars.flags=https://mcflags.emc.gs",
+        "-Daikars.new.flags=true",
+    ]
+
+
+def _is_default_extra_jvm_args(tokens):
+    """예전 기본값/현재 기본값 그대로인지 (힙 크기에 맞춰 재생성 대상)."""
+    if not tokens:
+        return True
+    if tokens == OLD_DEFAULT_EXTRA_JVM_ARGS.split():
+        return True
+    return tokens in (aikar_jvm_args(8), aikar_jvm_args(16))
+
+
+def optimized_jvm_args(cfg, heap_gb):
+    """추가 JVM 인자 최종 목록.
+
+    - 최적화 끔(aikar_flags=False): 사용자가 적은 인자 그대로.
+    - 기본값 그대로거나 비어 있음: 힙 크기에 맞는 Aikar flags.
+    - 다른 GC를 직접 지정함: 사용자 선택 존중, 건드리지 않음.
+    - 그 외 사용자 인자: Aikar 뒤에 붙여 사용자 값이 우선하게 함.
+    """
+    extra = (cfg.get("extra_jvm_args") or "").split()
+    if not cfg.get("aikar_flags", True):
+        return extra
+    if any(tok in _OTHER_GC_FLAGS for tok in extra):
+        return extra
+    base = aikar_jvm_args(heap_gb)
+    if _is_default_extra_jvm_args(extra):
+        return base
+    return base + extra
+
+
+def heap_gb_of(cfg):
+    """실제로 쓸 힙(GB). 최적화 켜짐이면 Xms=Xmx=최대값."""
+    def _gb(key, default):
+        try:
+            return max(1, min(64, int(cfg.get(key, default))))
+        except (TypeError, ValueError):
+            return default
+    ram_min = _gb("ram_min_gb", 8)
+    ram_max = _gb("ram_max_gb", 8)
+    if cfg.get("aikar_flags", True):
+        heap = max(ram_min, ram_max)
+        return heap, heap
+    return ram_min, ram_max
+
+
 DEFAULT_CONFIG = {
     "server_dir": "",
     "java_path": "java",
     "launch_mode": "auto",          # auto | win_args | jar | bat | custom
     "jar_file": "",                 # launch_mode=jar 일 때 (서버 폴더 기준 상대경로 가능)
     "custom_command": "",           # launch_mode=custom 일 때 전체 명령
-    "ram_min_gb": 2,
+    "ram_min_gb": 8,
     "ram_max_gb": 8,
-    "extra_jvm_args": "-XX:+UseG1GC -XX:+ParallelRefProcEnabled -XX:MaxGCPauseMillis=200",
+    "extra_jvm_args": " ".join(aikar_jvm_args(8)),
+    "aikar_flags": True,   # Aikar 최적화 + Xms=Xmx (설정에서 끌 수 있음)
     "auto_restart_crash": True,
     "auto_restart_delay_sec": 10,
     "scheduled_restart_time": "",   # "04:00" 형식, 비우면 끔
@@ -180,6 +278,11 @@ def load_config():
         pass
     except Exception:
         pass
+    # 예전 기본 JVM 인자 그대로면 새 기본값으로 바꿔 설정 화면에도
+    # 실제 적용될 값이 보이게 한다. 사용자가 직접 바꾼 값은 유지.
+    if (cfg.get("extra_jvm_args") or "").split() == \
+            OLD_DEFAULT_EXTRA_JVM_ARGS.split():
+        cfg["extra_jvm_args"] = DEFAULT_CONFIG["extra_jvm_args"]
     return cfg
 
 
@@ -825,20 +928,23 @@ def build_launch_command(cfg):
         raise ValueError("서버 폴더가 올바르지 않습니다. 설정에서 지정하세요.")
     mode = cfg.get("launch_mode", "auto")
     java = cfg.get("java_path", "java").strip() or "java"
-    ram = [f"-Xms{int(cfg.get('ram_min_gb', 2))}G",
-           f"-Xmx{int(cfg.get('ram_max_gb', 8))}G"]
-    extra = (cfg.get("extra_jvm_args") or "").split()
+    ram_min, ram_max = heap_gb_of(cfg)
+    ram = [f"-Xms{ram_min}G", f"-Xmx{ram_max}G"]
+    extra = optimized_jvm_args(cfg, ram_max)
 
     def win_args_cmd():
         wa = find_win_args(server_dir)
         if not wa:
             return None
         rel = os.path.relpath(wa, server_dir)
-        cmd = [java] + ram + extra
+        cmd = [java]
         user_args = os.path.join(server_dir, "user_jvm_args.txt")
         if os.path.isfile(user_args):
+            # user_jvm_args.txt를 먼저 읽고, 앱 설정(RAM/최적화)이
+            # 뒤에서 덮게 한다. 예전 순서에서는 파일 안의 -Xmx 등이
+            # 설정 화면 값을 조용히 무시할 수 있었다.
             cmd.append("@user_jvm_args.txt")
-        cmd += UTF8_JVM_ARGS + [f"@{rel}", "nogui"]
+        cmd += ram + extra + UTF8_JVM_ARGS + [f"@{rel}", "nogui"]
         return cmd
 
     def jar_cmd():
@@ -869,19 +975,19 @@ def build_launch_command(cfg):
         cmd = win_args_cmd()
         if not cmd:
             raise ValueError("NeoForge win_args.txt를 찾지 못했습니다.")
-        return cmd, "NeoForge win_args.txt"
+        return cmd, f"NeoForge win_args.txt, 힙 {ram_max}GB"
     if mode == "jar":
         cmd = jar_cmd()
         if not cmd:
             raise ValueError("실행할 jar를 찾지 못했습니다. 설정에서 지정하세요.")
-        return cmd, "jar 직접 실행"
+        return cmd, f"jar 직접 실행, 힙 {ram_max}GB"
     # auto: win_args > jar > run.bat
     cmd = win_args_cmd()
     if cmd:
-        return cmd, "NeoForge win_args.txt (자동)"
+        return cmd, f"NeoForge win_args.txt (자동), 힙 {ram_max}GB"
     cmd = jar_cmd()
     if cmd:
-        return cmd, "jar 직접 실행 (자동)"
+        return cmd, f"jar 직접 실행 (자동), 힙 {ram_max}GB"
     if os.path.isfile(os.path.join(server_dir, "run.bat")):
         return ["cmd", "/c", "run.bat"], "run.bat (자동)"
     raise ValueError("서버 실행 방법을 찾지 못했습니다. "
@@ -2239,35 +2345,42 @@ def run_gui():
             ttk.Checkbutton(tab, text="모드팩 동기화 전 기존 mods 백업",
                             variable=self.var_sync_backup).grid(
                                 row=r + 1, column=1, sticky="w", pady=2)
+            self.var_aikar = tk.BooleanVar(
+                value=bool(self.cfg.get("aikar_flags", True)))
+            ttk.Checkbutton(
+                tab,
+                text="JVM 최적화 (Aikar flags + 최소/최대 RAM 동일 적용)",
+                variable=self.var_aikar).grid(
+                    row=r + 2, column=1, sticky="w", pady=2)
             ttk.Label(tab, text="수동 제외 패턴 (한 줄에 하나, 예: *sodium*)"
-                      ).grid(row=r + 2, column=0, sticky="nw", pady=4)
+                      ).grid(row=r + 3, column=0, sticky="nw", pady=4)
             self.exclude_text = scrolledtext.ScrolledText(
                 tab, height=4, bg=PANEL, fg=FG, insertbackground=FG,
                 font=("Malgun Gothic", 10))
-            self.exclude_text.grid(row=r + 2, column=1, sticky="ew", pady=4,
+            self.exclude_text.grid(row=r + 3, column=1, sticky="ew", pady=4,
                                    padx=6)
             self.exclude_text.insert(
                 "1.0", "\n".join(self.cfg.get("sync_exclude_patterns") or []))
             ttk.Label(tab, text="강제 포함 패턴 (제외보다 우선)").grid(
-                row=r + 3, column=0, sticky="nw", pady=4)
+                row=r + 4, column=0, sticky="nw", pady=4)
             self.include_text = scrolledtext.ScrolledText(
                 tab, height=3, bg=PANEL, fg=FG, insertbackground=FG,
                 font=("Malgun Gothic", 10))
-            self.include_text.grid(row=r + 3, column=1, sticky="ew", pady=4,
+            self.include_text.grid(row=r + 4, column=1, sticky="ew", pady=4,
                                    padx=6)
             self.include_text.insert(
                 "1.0", "\n".join(self.cfg.get("force_include_patterns") or []))
             ttk.Button(tab, text="설정 저장", style="Accent.TButton",
                        command=self.on_save_settings).grid(
-                           row=r + 4, column=1, sticky="w", pady=8)
+                           row=r + 5, column=1, sticky="w", pady=8)
             ttk.Label(tab, text="설치된 NeoForge").grid(
-                row=r + 5, column=0, sticky="w", pady=2)
+                row=r + 6, column=0, sticky="w", pady=2)
             self.neoforge_var = tk.StringVar(value="확인 중...")
             ttk.Label(tab, textvariable=self.neoforge_var).grid(
-                row=r + 5, column=1, sticky="w", pady=2, padx=6)
+                row=r + 6, column=1, sticky="w", pady=2, padx=6)
             ttk.Button(tab, text="NeoForge 업데이트",
                        command=self.on_neoforge_update).grid(
-                           row=r + 5, column=2, pady=2)
+                           row=r + 6, column=2, pady=2)
             self._refresh_neoforge_label()
 
         def _browse(self, key, kind):
@@ -2299,6 +2412,7 @@ def run_gui():
                 cfg[key] = val
             cfg["auto_restart_crash"] = bool(self.var_auto_restart.get())
             cfg["sync_backup_old_mods"] = bool(self.var_sync_backup.get())
+            cfg["aikar_flags"] = bool(self.var_aikar.get())
             cfg["sync_exclude_patterns"] = [
                 ln.strip() for ln in
                 self.exclude_text.get("1.0", "end").splitlines() if ln.strip()]
@@ -2629,7 +2743,9 @@ def run_gui():
                     cmd, cwd=cfg["server_dir"],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT, bufsize=0,
-                    env=utf8_java_env(),
+                    env=utf8_java_env(extra_jvm_args=(
+                        optimized_jvm_args(cfg, heap_gb_of(cfg)[1])
+                        if "run.bat" in desc else None)),
                     shell=isinstance(cmd, str),
                     creationflags=creationflags)
             except Exception as e:
