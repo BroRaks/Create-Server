@@ -4,7 +4,8 @@
 Raks Create Server — 서버 런처/모니터
 
 Minecraft 1.21.1 / NeoForge 모드팩 서버를 관리하는 GUI 프로그램.
-- 서버 시작/중지/재시작, 콘솔, 플레이어/TPS/RAM 모니터링
+- 서버 시작/중지/재시작, 콘솔, 유저 채팅/유저 명령어만 따로 보는 탭,
+  플레이어/TPS/RAM 모니터링
 - 월드 백업(수동/자동), 크래시 자동 재시작, 정기 재시작
 - BroRaks/Create 모드팩(pack.zip) 동기화
 - BroRaks/Create-Server 릴리스 기반 자가 업데이트
@@ -815,8 +816,13 @@ class ConsoleLogFile:
 # ----------------------------------------------------------------------
 # 로그 파싱 (테스트 대상 핵심 로직)
 # ----------------------------------------------------------------------
-RE_JOIN = re.compile(r"\[Server thread/INFO\]: (\w{1,16}) joined the game")
-RE_LEAVE = re.compile(r"\[Server thread/INFO\]: (\w{1,16}) left the game")
+# 실제 로그는 "[시각] [Server thread/INFO] [minecraft/MinecraftServer]: ..."
+# 처럼 로거 이름이 끼어 있다. 예전 정규식은 이 구간이 없어 접속/퇴장/채팅
+# 분류가 실제로는 맞지 않았으므로, 로거 구간을 선택적으로 허용한다.
+_LOG_PREFIX = (r"(?:\[(?P<time>\d{2}:\d{2}:\d{2})\]\s*)?"
+               r"\[Server thread/INFO\](?:\s*\[[^\]]+\])?:\s*")
+RE_JOIN = re.compile(_LOG_PREFIX + r"(?P<name>\w{1,16}) joined the game")
+RE_LEAVE = re.compile(_LOG_PREFIX + r"(?P<name>\w{1,16}) left the game")
 RE_LIST = re.compile(
     r"There are (\d+) of a max of (\d+) players online:?\s*(.*)$")
 RE_TPS = re.compile(r"Mean TPS:\s*([0-9]+(?:\.[0-9]+)?)")
@@ -832,19 +838,70 @@ RE_TPS_DIMENSION = re.compile(
     r":\s*[0-9]+(?:[.,][0-9]+)?\s*TPS\s*"
     r"\(\s*(?:초당\s*)?[0-9]+(?:[.,][0-9]+)?\s*(?:ms/tick|틱)\)")
 RE_DONE = re.compile(r'Done \([0-9.]+s\)! For help, type "help"')
-RE_CHAT = re.compile(r"\[Server thread/INFO\]: <[^>]+> ")
+# 유저 채팅: "<이름> 내용". 서명 없는 채팅은 "[Not Secure] <이름> 내용".
+# 이름 자리에는 칭호/닉네임이 섞일 수 있어 '>' 전까지를 이름으로 본다.
+RE_CHAT = re.compile(
+    _LOG_PREFIX + r"(?:\[Not Secure\]\s*)?<(?P<name>[^>\n]{1,64})>\s"
+    r"(?P<message>.*)$")
+# 유저 명령어: 바닐라가 남기는 "이름 issued server command: /명령 ..." 줄.
+# 앱 콘솔에서 직접 친 명령("> ...")은 유저 명령어가 아니므로 넣지 않는다.
+RE_USER_COMMAND = re.compile(
+    _LOG_PREFIX + r"(?P<name>[A-Za-z0-9_]{2,16}) issued server command:\s*"
+    r"(?P<command>/.*)$")
 RE_WARN = re.compile(r"/WARN\]")
 RE_ERROR = re.compile(r"/(ERROR|FATAL)\]")
 
 
+def parse_chat_line(line):
+    """서버 로그 줄 -> 유저 채팅 dict 또는 None.
+
+    반환: {"kind": "chat", "time": "HH:MM:SS"|"", "name": 이름,
+           "text": 내용}
+    [Server] 공지(say)나 시스템 메시지는 유저 대화가 아니라 제외한다.
+    파티/귓속말 탭 입력은 패킷으로 가서 콘솔 로그에 남지 않으므로
+    여기에도 안 뜬다 (/파티·/w 같은 명령 형태는 명령어 탭에 남는다).
+    """
+    m = RE_CHAT.search(line)
+    if not m:
+        return None
+    name = m.group("name").strip()
+    if not name or name.lower() == "server":
+        return None
+    return {"kind": "chat", "time": m.group("time") or "",
+            "name": name, "text": m.group("message")}
+
+
+def parse_user_command(line):
+    """서버 로그 줄 -> 유저 명령어 dict 또는 None.
+
+    반환: {"kind": "command", "time": ..., "name": 이름,
+           "text": "/명령 ..."}
+    """
+    m = RE_USER_COMMAND.search(line)
+    if not m:
+        return None
+    return {"kind": "command", "time": m.group("time") or "",
+            "name": m.group("name"), "text": m.group("command").strip()}
+
+
+def format_log_entry(entry):
+    """채팅/명령어 항목 한 줄 표시 문자열 (복사/검색 공용)."""
+    stamp = f"[{entry['time']}] " if entry.get("time") else ""
+    if entry.get("kind") == "command":
+        return f"{stamp}{entry['name']}: {entry['text']}"
+    return f"{stamp}<{entry['name']}> {entry['text']}"
+
+
 def classify_line(line):
-    """콘솔 색상 구분용 분류: error|warn|chat|info|plain"""
+    """콘솔 색상 구분용 분류: error|warn|chat|command|info|plain"""
     if RE_ERROR.search(line):
         return "error"
     if RE_WARN.search(line):
         return "warn"
-    if RE_CHAT.search(line):
+    if parse_chat_line(line):
         return "chat"
+    if parse_user_command(line):
+        return "command"
     if "[Server thread/INFO]" in line or "/INFO]" in line:
         return "info"
     return "plain"
@@ -881,12 +938,12 @@ def group_log_lines(batch):
 
 def parse_join(line):
     m = RE_JOIN.search(line)
-    return m.group(1) if m else None
+    return m.group("name") if m else None
 
 
 def parse_leave(line):
     m = RE_LEAVE.search(line)
-    return m.group(1) if m else None
+    return m.group("name") if m else None
 
 
 def parse_list(line):
@@ -2326,6 +2383,8 @@ def run_gui():
             self._last_progress_at = 0.0
             self.cmd_history = []
             self.cmd_hist_idx = None
+            # 유저 채팅/명령어 탭 상태 (kind -> 항목 목록/위젯 묶음)
+            self._log_views = {}
             self.suppress_tps_until = 0
             self.pending_restart_at = None
             self.restart_reason = ""
@@ -2443,7 +2502,16 @@ def run_gui():
 
             nb = ttk.Notebook(root)
             nb.pack(fill="both", expand=True, padx=10, pady=(4, 10))
+            self.notebook = nb
             self._build_console_tab(nb)
+            self._build_log_view_tab(nb, "chat", "유저 채팅",
+                                     "아직 유저 채팅이 없습니다. "
+                                     "서버가 켜진 뒤 오간 일반 채팅만 "
+                                     "여기에 모입니다.")
+            self._build_log_view_tab(nb, "command", "유저 명령어",
+                                     "아직 유저 명령어가 없습니다. "
+                                     "플레이어가 친 /명령만 여기에 "
+                                     "모입니다.")
             self._build_monitor_tab(nb)
             self._build_backup_tab(nb)
             self._build_settings_tab(nb)
@@ -2458,7 +2526,8 @@ def run_gui():
                 font=("Malgun Gothic", 10), wrap="word", state="disabled")
             self.console.pack(fill="both", expand=True)
             for tag, color in (("error", ERR), ("warn", WARN),
-                               ("chat", CHAT), ("info", "#c9d1d9"),
+                               ("chat", CHAT), ("command", WARN),
+                               ("info", "#c9d1d9"),
                                ("plain", DIM), ("system", ACCENT)):
                 self.console.tag_configure(tag, foreground=color)
             row = ttk.Frame(tab)
@@ -2495,6 +2564,150 @@ def run_gui():
                        command=self.on_save_log).pack(side="right", padx=3)
             ttk.Button(quick, text="로그 복사",
                        command=self.on_copy_log).pack(side="right", padx=3)
+
+        def _build_log_view_tab(self, nb, kind, title, empty_text):
+            """콘솔에서 한 종류(유저 채팅/유저 명령어)만 모아 보는 탭."""
+            import tkinter as tk
+            from tkinter import ttk, scrolledtext
+            tab = ttk.Frame(nb, padding=8)
+            nb.add(tab, text=title)
+            top = ttk.Frame(tab)
+            top.pack(fill="x", pady=(0, 6))
+            ttk.Label(top, text="검색:", style="Dim.TLabel").pack(
+                side="left")
+            search_var = tk.StringVar()
+            search = ttk.Entry(top, textvariable=search_var, width=28)
+            search.pack(side="left", padx=6)
+            count_var = tk.StringVar(value="0개")
+            ttk.Label(top, textvariable=count_var,
+                      style="Dim.TLabel").pack(side="left")
+            autoscroll = tk.BooleanVar(value=True)
+            ttk.Checkbutton(top, text="자동 스크롤",
+                            variable=autoscroll).pack(side="right")
+            ttk.Button(top, text="비우기",
+                       command=lambda k=kind: self._clear_log_view(k)
+                       ).pack(side="right", padx=6)
+            ttk.Button(top, text="복사",
+                       command=lambda k=kind: self._copy_log_view(k)
+                       ).pack(side="right", padx=3)
+            text = scrolledtext.ScrolledText(
+                tab, bg="#14171c", fg=FG, insertbackground=FG,
+                font=("Malgun Gothic", 10), wrap="word", state="disabled")
+            text.pack(fill="both", expand=True)
+            text.tag_configure("time", foreground=DIM)
+            text.tag_configure("name", foreground=CHAT)
+            text.tag_configure("cmd", foreground=WARN)
+            text.tag_configure("body", foreground=FG)
+            text.tag_configure("empty", foreground=DIM)
+            view = {"tab": tab, "title": title, "text": text,
+                    "entries": [], "search_var": search_var,
+                    "count_var": count_var, "autoscroll": autoscroll,
+                    "empty_text": empty_text, "shown": 0}
+            self._log_views[kind] = view
+            search_var.trace_add(
+                "write", lambda *_a, k=kind: self._render_log_view(k))
+            self._render_log_view(kind)
+
+        def _log_view_matches(self, view, entry):
+            needle = view["search_var"].get().strip().lower()
+            if not needle:
+                return True
+            return needle in format_log_entry(entry).lower()
+
+        def _insert_log_entry(self, view, entry):
+            text = view["text"]
+            if entry.get("time"):
+                text.insert("end", f"[{entry['time']}] ", "time")
+            if entry.get("kind") == "command":
+                text.insert("end", f"{entry['name']}: ", "name")
+                text.insert("end", entry["text"] + "\n", "cmd")
+            else:
+                text.insert("end", f"<{entry['name']}> ", "name")
+                text.insert("end", entry["text"] + "\n", "body")
+
+        def _render_log_view(self, kind):
+            view = self._log_views.get(kind)
+            if not view:
+                return
+            shown = [e for e in view["entries"]
+                     if self._log_view_matches(view, e)]
+            text = view["text"]
+            text.configure(state="normal")
+            text.delete("1.0", "end")
+            if shown:
+                for entry in shown:
+                    self._insert_log_entry(view, entry)
+            else:
+                text.insert("end", view["empty_text"] + "\n", "empty")
+            text.configure(state="disabled")
+            if view["autoscroll"].get():
+                text.see("end")
+            view["shown"] = len(shown)
+            total = len(view["entries"])
+            if len(shown) == total:
+                view["count_var"].set(f"{total}개")
+            else:
+                view["count_var"].set(f"{len(shown)} / {total}개")
+            try:
+                self.notebook.tab(
+                    view["tab"],
+                    text=f"{view['title']} ({total})" if total
+                    else view["title"])
+            except Exception:
+                pass
+
+        def _add_log_entry(self, entry):
+            """UI 스레드에서만 호출: 채팅/명령어 탭에 한 줄 추가."""
+            view = self._log_views.get(entry.get("kind"))
+            if not view:
+                return
+            had_match = view["shown"] > 0
+            view["entries"].append(entry)
+            # 오래된 항목 정리 (검색 재구성 비용도 함께 제한)
+            if len(view["entries"]) > 3000:
+                del view["entries"][:len(view["entries"]) - 2500]
+                self._render_log_view(entry["kind"])
+                return
+            if self._log_view_matches(view, entry):
+                view["shown"] += 1
+                text = view["text"]
+                text.configure(state="normal")
+                if not had_match:
+                    text.delete("1.0", "end")   # 빈 안내 문구 제거
+                self._insert_log_entry(view, entry)
+                lines = int(text.index("end-1c").split(".")[0])
+                if lines > 5000:
+                    text.delete("1.0", f"{lines - 4000}.0")
+                text.configure(state="disabled")
+                if view["autoscroll"].get():
+                    text.see("end")
+            total = len(view["entries"])
+            shown = view["shown"]
+            view["count_var"].set(
+                f"{total}개" if shown == total
+                else f"{shown} / {total}개")
+            try:
+                self.notebook.tab(view["tab"],
+                                  text=f"{view['title']} ({total})")
+            except Exception:
+                pass
+
+        def _clear_log_view(self, kind):
+            view = self._log_views.get(kind)
+            if view:
+                view["entries"] = []
+                self._render_log_view(kind)
+
+        def _copy_log_view(self, kind):
+            view = self._log_views.get(kind)
+            if not view:
+                return
+            lines = [format_log_entry(e) for e in view["entries"]
+                     if self._log_view_matches(view, e)]
+            if not lines:
+                return
+            self.root.clipboard_clear()
+            self.root.clipboard_append("\n".join(lines))
 
         def _build_monitor_tab(self, nb):
             import tkinter as tk
@@ -3105,6 +3318,12 @@ def run_gui():
                 self._ui_call(lambda: self._set_state("running"))
                 self.log("[서버] 시작 완료!", "system")
             self.log(line, classify_line(line), to_file=False)
+            # 유저 채팅/명령어 탭에도 같은 줄을 따로 모은다.
+            # 이 메서드는 리더 스레드라 UI 갱신은 ui_queue로 넘긴다.
+            entry = parse_chat_line(line) or parse_user_command(line)
+            if entry:
+                self._ui_call(
+                    lambda e=entry: self._add_log_entry(e))
 
         def _on_process_exit(self, code):
             was_stopping = self.state == "stopping"
