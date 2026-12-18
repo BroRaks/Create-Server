@@ -6,7 +6,8 @@ Raks Create Server — 서버 런처/모니터
 Minecraft 1.21.1 / NeoForge 모드팩 서버를 관리하는 GUI 프로그램.
 - 서버 시작/중지/재시작, 콘솔, 유저 채팅/유저 명령어만 따로 보는 탭,
   플레이어/TPS/RAM 모니터링
-- 월드 백업(수동/자동), 크래시 자동 재시작, 정기 재시작
+- 월드 백업(수동/간격/지정 시각 자동), 크래시 자동 재시작, 정기 재시작,
+  TPS 저하 알림(연속 측정·쿨다운·회복 알림)
 - BroRaks/Create 모드팩(pack.zip) 동기화
 - BroRaks/Create-Server 릴리스 기반 자가 업데이트
 
@@ -505,8 +506,14 @@ DEFAULT_CONFIG = {
     "backup_dir": "",               # 비우면 서버폴더/backups
     "world_dirs": "world",          # 쉼표 구분
     "backup_keep": 10,
-    "auto_backup_hours": 0,         # 0이면 끔
-    "tps_poll_sec": 30,             # 0이면 끔
+    "auto_backup_hours": 0,         # 간격 자동 백업 (시간), 0이면 끔
+    "auto_backup_times": "",        # 지정 시각 자동 백업 "04:00, 16:00", 비우면 끔
+    "tps_poll_sec": 30,             # 0이면 끔 (끄면 TPS 저하 알림도 안 옴)
+    "tps_alert_threshold": 18.0,    # 이 값 미만이면 저하, 0이면 알림 끔
+    "tps_alert_consecutive": 3,     # 연속 이 횟수 미만일 때 알림 (순간 하락 무시)
+    "tps_alert_cooldown_min": 10,   # 저하 지속 시 재알림 간격 (분), 0=회복 전까지 1회
+    "tps_alert_sound": True,        # 알림 시 벨소리
+    "tps_alert_ingame": False,      # 게임 채팅에도 공지 (기본 끔)
     "sync_exclude_patterns": [],  # 수동 제외 패턴 (사용자 지정)
     "force_include_patterns": [],  # 강제 포함 패턴
     "sync_backup_old_mods": True,   # 동기화 전 기존 mods 백업
@@ -982,6 +989,137 @@ def is_tps_line(line):
                 or RE_TPS_DIMENSION.search(line)
                 or "Mean TPS" in line or "Mean tick time" in line
                 or line.rstrip().endswith("TPS from last 1m, 5m, 15m:"))
+
+
+# 지정 시각 백업을 놓쳤을 때 따라잡는 유예 (초).
+# 앱을 예약 시각 조금 뒤에 켜거나 다른 작업 중이었으면 이 안에 실행한다.
+# 그보다 오래 지난 시각은 오늘 몫을 건너뛰고 내일 다시 한다.
+BACKUP_TIME_GRACE_SEC = 30 * 60
+# 다른 작업 때문에 미뤄진 예약 백업이 이보다 오래 밀리면 버린다.
+BACKUP_PENDING_EXPIRE_SEC = 6 * 3600
+
+
+def parse_backup_times(text):
+    """'04:00, 16:30' -> [(4, 0), (16, 30)] 정렬·중복 제거.
+
+    쉼표/공백 구분을 모두 받고, 형식이 틀리거나 범위를 벗어난
+    항목(예: 25:00)은 버린다.
+    """
+    times = set()
+    for part in re.split(r"[,\s]+", str(text or "").strip()):
+        if not part:
+            continue
+        m = re.fullmatch(r"(\d{1,2}):(\d{2})", part)
+        if not m:
+            continue
+        hour, minute = int(m.group(1)), int(m.group(2))
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            times.add((hour, minute))
+    return sorted(times)
+
+
+def invalid_backup_time_tokens(text):
+    """백업 시각 입력에서 버려질 항목 목록 (저장 시 경고용)."""
+    bad = []
+    for part in re.split(r"[,\s]+", str(text or "").strip()):
+        if not part:
+            continue
+        m = re.fullmatch(r"(\d{1,2}):(\d{2})", part)
+        if not m or not (0 <= int(m.group(1)) <= 23
+                         and 0 <= int(m.group(2)) <= 59):
+            bad.append(part)
+    return bad
+
+
+def format_backup_times(times):
+    return ", ".join(f"{h:02d}:{m:02d}" for h, m in times)
+
+
+def due_backup_times(times, now_dt, done_keys,
+                     grace_sec=BACKUP_TIME_GRACE_SEC):
+    """지금 실행해야 할 예약 백업 키 목록 ['2026-12-18 04:00', ...].
+
+    예약 시각부터 grace_sec 안이고 오늘 아직 안 한 것만 돌려준다.
+    자정을 넘긴 유예(예: 23:50 예약, 00:10 실행)도 어제 날짜 키로 잡는다.
+    """
+    due = []
+    for day_offset in (0, -1):
+        day = (now_dt + timedelta(days=day_offset)).date()
+        for hour, minute in times:
+            target = datetime(day.year, day.month, day.day, hour, minute)
+            delta = (now_dt - target).total_seconds()
+            key = target.strftime("%Y-%m-%d %H:%M")
+            if 0 <= delta < grace_sec and key not in done_keys:
+                due.append(key)
+    return due
+
+
+def next_backup_datetime(times, now_dt):
+    """다음 예약 백업 시각 (오늘 남은 것 중 가장 이른 것, 없으면 내일)."""
+    if not times:
+        return None
+    for day_offset in (0, 1):
+        day = (now_dt + timedelta(days=day_offset)).date()
+        for hour, minute in times:
+            target = datetime(day.year, day.month, day.day, hour, minute)
+            if target > now_dt:
+                return target
+    return None
+
+
+class TpsAlertTracker:
+    """TPS 저하 알림 상태기계.
+
+    - 기준 미만 측정이 consecutive회 연속일 때 처음 알린다
+      (순간 하락 한 번으로 울리지 않게).
+    - 저하가 이어지면 cooldown_sec마다 다시 알린다.
+      cooldown_sec가 0이면 회복 전까지 한 번만 알린다.
+    - 기준 이상이 2회 연속이면 회복으로 보고 한 번 알린다.
+      한 번 튀어 오른 값으로 회복 처리하지 않기 위해서다.
+    """
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.low_count = 0
+        self.recovery_count = 0
+        self.alerting = False
+        self.last_alert_at = None
+
+    def update(self, tps, now, threshold, consecutive=3,
+               cooldown_sec=600):
+        """측정값 하나를 넣고 'alert'|'recovered'|None을 돌려준다."""
+        if tps is None or not threshold or threshold <= 0:
+            self.low_count = 0
+            self.recovery_count = 0
+            self.alerting = False
+            return None
+        need = max(1, int(consecutive or 1))
+        if tps < threshold:
+            self.low_count += 1
+            self.recovery_count = 0
+            if self.low_count < need:
+                return None
+            if not self.alerting:
+                self.alerting = True
+                self.last_alert_at = now
+                return "alert"
+            if cooldown_sec and cooldown_sec > 0 \
+                    and self.last_alert_at is not None \
+                    and now - self.last_alert_at >= cooldown_sec:
+                self.last_alert_at = now
+                return "alert"
+            return None
+        self.low_count = 0
+        if self.alerting:
+            self.recovery_count += 1
+            if self.recovery_count >= 2:
+                self.alerting = False
+                self.recovery_count = 0
+                self.last_alert_at = None
+                return "recovered"
+        return None
 
 
 def is_excluded(filename, patterns):
@@ -2389,6 +2527,9 @@ def run_gui():
             self.pending_restart_at = None
             self.restart_reason = ""
             self.last_backup_at = time.time()
+            self._backup_times_done = set()   # 실행한 예약 백업 키
+            self._pending_backup_since = None  # 작업 중이라 미뤄진 예약 백업
+            self.tps_alert = TpsAlertTracker()
             self.last_tps_poll = 0
             self.last_sched_warn_date = None
             self.busy = False           # 백업/동기화/업데이트 작업 중
@@ -2732,6 +2873,43 @@ def run_gui():
             self.monitor_var = tk.StringVar(value="-")
             ttk.Label(right, textvariable=self.monitor_var,
                       justify="left").pack(anchor="w", pady=6)
+            ttk.Separator(right, orient="horizontal").pack(
+                fill="x", pady=6)
+            ttk.Label(right, text="TPS 저하 알림",
+                      font=("Malgun Gothic", 11, "bold")).pack(anchor="w")
+            alert_rows = [
+                ("var_tps_threshold", "기준 TPS 미만이면 저하 (0=끔)",
+                 "tps_alert_threshold"),
+                ("var_tps_consecutive", "연속 측정 횟수",
+                 "tps_alert_consecutive"),
+                ("var_tps_cooldown", "재알림 간격 (분, 0=1회만)",
+                 "tps_alert_cooldown_min"),
+            ]
+            for attr, label, key in alert_rows:
+                row = ttk.Frame(right)
+                row.pack(fill="x", pady=2)
+                ttk.Label(row, text=label).pack(side="left")
+                var = tk.StringVar(value=str(self.cfg.get(key, "")))
+                setattr(self, attr, var)
+                ttk.Entry(row, textvariable=var, width=7).pack(
+                    side="right", padx=(8, 0))
+            self.var_tps_sound = tk.BooleanVar(
+                value=bool(self.cfg.get("tps_alert_sound", True)))
+            ttk.Checkbutton(right, text="알림 벨소리",
+                            variable=self.var_tps_sound).pack(
+                                anchor="w", pady=2)
+            self.var_tps_ingame = tk.BooleanVar(
+                value=bool(self.cfg.get("tps_alert_ingame", False)))
+            ttk.Checkbutton(right, text="게임 채팅에도 공지",
+                            variable=self.var_tps_ingame).pack(
+                                anchor="w", pady=2)
+            ttk.Button(right, text="알림 설정 저장",
+                       command=self.on_save_settings).pack(
+                           anchor="w", pady=4)
+            ttk.Label(
+                right, style="Dim.TLabel", wraplength=240,
+                text="설정 탭의 TPS 조회 간격이 0이면 측정값이 없어 "
+                     "알림도 오지 않습니다.").pack(anchor="w")
 
         def _build_backup_tab(self, nb):
             import tkinter as tk
@@ -2740,6 +2918,26 @@ def run_gui():
             nb.add(tab, text="백업")
             ttk.Label(tab, text="월드 백업 목록",
                       font=("Malgun Gothic", 11, "bold")).pack(anchor="w")
+            sched = ttk.Frame(tab)
+            sched.pack(fill="x", pady=(6, 0))
+            ttk.Label(
+                sched,
+                text="자동 백업 시각 (HH:MM, 쉼표 구분, 비우면 끔)").pack(
+                    side="left")
+            self.var_auto_backup_times = tk.StringVar(
+                value=str(self.cfg.get("auto_backup_times", "") or ""))
+            ttk.Entry(sched, textvariable=self.var_auto_backup_times,
+                      width=28).pack(side="left", padx=6)
+            ttk.Button(sched, text="백업 설정 저장",
+                       command=self.on_save_settings).pack(side="left")
+            self.backup_next_var = tk.StringVar(value="")
+            ttk.Label(tab, textvariable=self.backup_next_var,
+                      style="Dim.TLabel").pack(anchor="w", pady=(2, 0))
+            ttk.Label(
+                tab, style="Dim.TLabel",
+                text="예: 04:00, 16:00 · 앱이 켜져 있을 때만 실행됩니다. "
+                     "설정 탭의 간격 자동 백업과 함께 쓸 수 있고, "
+                     "서버가 꺼져 있어도 백업합니다.").pack(anchor="w")
             self.backup_list = tk.Listbox(
                 tab, bg="#14171c", fg=FG, font=("Malgun Gothic", 10),
                 borderwidth=0, highlightthickness=0)
@@ -2907,6 +3105,26 @@ def run_gui():
                 self.var_view_opt.get())
             cfg["sync_chunk_writes"] = bool(
                 self.var_sync_chunk_writes.get())
+            if hasattr(self, "var_auto_backup_times"):
+                cfg["auto_backup_times"] = format_backup_times(
+                    parse_backup_times(
+                        self.var_auto_backup_times.get()))
+                # 화면에도 정규화된 값(04:00 형식)을 되돌려 보여준다
+                self.var_auto_backup_times.set(cfg["auto_backup_times"])
+            if hasattr(self, "var_tps_threshold"):
+                try:
+                    threshold = float(self.var_tps_threshold.get())
+                except ValueError:
+                    threshold = DEFAULT_CONFIG["tps_alert_threshold"]
+                cfg["tps_alert_threshold"] = max(0.0, min(20.0, threshold))
+                cfg["tps_alert_consecutive"] = _clamp_int(
+                    self.var_tps_consecutive.get(),
+                    DEFAULT_CONFIG["tps_alert_consecutive"], 1, 20)
+                cfg["tps_alert_cooldown_min"] = _clamp_int(
+                    self.var_tps_cooldown.get(),
+                    DEFAULT_CONFIG["tps_alert_cooldown_min"], 0, 1440)
+                cfg["tps_alert_sound"] = bool(self.var_tps_sound.get())
+                cfg["tps_alert_ingame"] = bool(self.var_tps_ingame.get())
             cfg["sync_exclude_patterns"] = [
                 ln.strip() for ln in
                 self.exclude_text.get("1.0", "end").splitlines() if ln.strip()]
@@ -2917,9 +3135,19 @@ def run_gui():
             return cfg
 
         def on_save_settings(self):
+            if hasattr(self, "var_auto_backup_times"):
+                bad = invalid_backup_time_tokens(
+                    self.var_auto_backup_times.get())
+                if bad:
+                    self.log("[백업] 잘못된 자동 백업 시각은 버렸습니다: "
+                             + ", ".join(bad)
+                             + " (HH:MM 형식, 예: 04:00)", "warn")
             save_config(self.collect_settings())
+            # 기준이 바뀌었으면 옛 측정 횟수로 바로 울리지 않게 초기화
+            self.tps_alert.reset()
             self.log("[설정] 저장했습니다.", "system")
             self.refresh_backup_list()
+            self._refresh_backup_next()
             self._refresh_neoforge_label()
 
         def _refresh_neoforge_label(self):
@@ -3269,6 +3497,7 @@ def run_gui():
             self.started_at = time.time()
             self.players.clear()
             self.tps = None
+            self.tps_alert.reset()
             self._set_state("starting")
             self._stdin_queue = queue.Queue()
             threading.Thread(target=self._stdin_writer,
@@ -3288,6 +3517,43 @@ def run_gui():
             self.log(f"[서버] 프로세스 종료 (exit code {code})", "system")
             self._ui_call(lambda: self._on_process_exit(code))
 
+        def _check_tps_alert(self, tps):
+            """TPS 측정값 하나를 저하 알림 상태기계에 넣는다.
+
+            리더 스레드에서 불리므로 벨소리만 UI 큐로 넘기고,
+            로그/게임 공지는 스레드 안전한 통로만 쓴다.
+            """
+            if self.state != "running":
+                return
+            try:
+                threshold = float(
+                    self.cfg.get("tps_alert_threshold", 18.0) or 0)
+            except (TypeError, ValueError):
+                threshold = 18.0
+            consecutive = _clamp_int(
+                self.cfg.get("tps_alert_consecutive", 3), 3, 1, 20)
+            cooldown_sec = _clamp_int(
+                self.cfg.get("tps_alert_cooldown_min", 10), 10,
+                0, 1440) * 60
+            event = self.tps_alert.update(
+                tps, time.time(), threshold, consecutive, cooldown_sec)
+            if event == "alert":
+                self.log(
+                    f"[TPS 경고] TPS {tps:.1f} — 기준 {threshold:.1f} "
+                    f"미만이 {consecutive}회 연속 측정됐습니다. "
+                    "서버 부하를 확인하세요.", "error")
+                if self.cfg.get("tps_alert_sound", True):
+                    self._ui_call(lambda: self.root.bell())
+                if self.cfg.get("tps_alert_ingame", False):
+                    self.send_command(
+                        f"say [공지] 서버 TPS가 {tps:.1f}로 떨어졌습니다.")
+            elif event == "recovered":
+                self.log(f"[TPS] TPS {tps:.1f} — 기준 {threshold:.1f} "
+                         "이상으로 회복했습니다.", "system")
+                if self.cfg.get("tps_alert_ingame", False):
+                    self.send_command(
+                        f"say [공지] 서버 TPS가 {tps:.1f}로 회복했습니다.")
+
         def _handle_server_line(self, line):
             # 파일 로그에는 숨김 줄(TPS 조회 응답)까지 전부 남긴다
             self.log_file.write(line)
@@ -3298,6 +3564,7 @@ def run_gui():
                 if tps_info:
                     if tps_info[0] is not None:
                         self.tps = tps_info[0]
+                        self._check_tps_alert(tps_info[0])
                     if tps_info[1] is not None:
                         self.tick_ms = tps_info[1]
                 if time.time() < self.suppress_tps_until:
@@ -3331,6 +3598,7 @@ def run_gui():
             self.started_at = None
             self.players.clear()
             self.tps = None
+            self.tps_alert.reset()
             self._set_state("stopped")
             if self.pending_restart_at is not None:
                 return  # 재시작 예약이 처리
@@ -3453,6 +3721,9 @@ def run_gui():
                 self.log("[백업] 다른 작업이 진행 중입니다.", "warn")
                 return
             self.collect_settings()
+            # 작업 스레드가 busy를 켜기 전 틱이 한 번 더 들어와
+            # 백업이 겹쳐 시작되지 않게 여기서 먼저 켠다.
+            self.busy = True
             threading.Thread(target=self._backup_worker, daemon=True).start()
 
         def _backup_worker(self):
@@ -3815,6 +4086,88 @@ def run_gui():
             self._ui_call(lambda: self.progress.configure(value=pct))
 
         # ---------- 주기 작업 ----------
+        def _check_auto_backup(self, now):
+            """지정 시각 백업과 간격 백업 중 먼저 온 것을 실행한다."""
+            now_dt = datetime.fromtimestamp(now)
+            times = parse_backup_times(
+                self.cfg.get("auto_backup_times", ""))
+            # 오래된 실행 기록 정리 (오늘/어제 것만 유지)
+            keep_prefixes = {
+                now_dt.strftime("%Y-%m-%d"),
+                (now_dt - timedelta(days=1)).strftime("%Y-%m-%d")}
+            self._backup_times_done = {
+                k for k in self._backup_times_done
+                if k[:10] in keep_prefixes}
+            due = due_backup_times(times, now_dt,
+                                   self._backup_times_done)
+            if due:
+                # 같은 시각을 두 번 하지 않게 먼저 기록한다.
+                # 백업이 실패해도 그날 그 시각은 다시 시도하지 않는다
+                # (실패 로그가 남고, 간격 백업/수동 백업으로 보완 가능).
+                self._backup_times_done.update(due)
+                if self._pending_backup_since is None:
+                    self._pending_backup_since = now
+                    if self.busy:
+                        self.log(
+                            "[백업] 예약 시각("
+                            + ", ".join(k[11:] for k in due)
+                            + ")이 됐지만 다른 작업 중이라 끝나면 "
+                              "백업합니다.", "system")
+            if self._pending_backup_since is not None:
+                if now - self._pending_backup_since \
+                        > BACKUP_PENDING_EXPIRE_SEC:
+                    self._pending_backup_since = None
+                    self.log("[백업] 미뤄진 예약 백업이 너무 오래 밀려 "
+                             "건너뜁니다.", "warn")
+                elif not self.busy:
+                    self._pending_backup_since = None
+                    self.log("[백업] 예약 백업 시작", "system")
+                    self.on_backup()
+                    return
+                else:
+                    return
+            try:
+                hours = float(self.cfg.get("auto_backup_hours", 0) or 0)
+            except (TypeError, ValueError):
+                hours = 0
+            if hours and not self.busy \
+                    and now - self.last_backup_at >= hours * 3600:
+                self.log("[백업] 자동 백업 시작", "system")
+                self.on_backup()
+
+        def _refresh_backup_next(self):
+            """백업 탭의 다음 자동 백업 안내 갱신."""
+            if not hasattr(self, "backup_next_var"):
+                return
+            now = time.time()
+            now_dt = datetime.fromtimestamp(now)
+            candidates = []
+            nxt = next_backup_datetime(
+                parse_backup_times(self.cfg.get("auto_backup_times", "")),
+                now_dt)
+            if nxt is not None:
+                candidates.append((nxt.timestamp(),
+                                   nxt.strftime("%m-%d %H:%M")
+                                   + " (지정 시각)"))
+            try:
+                hours = float(self.cfg.get("auto_backup_hours", 0) or 0)
+            except (TypeError, ValueError):
+                hours = 0
+            if hours:
+                at = self.last_backup_at + hours * 3600
+                label = datetime.fromtimestamp(at).strftime(
+                    "%m-%d %H:%M") + " (간격)"
+                candidates.append((max(at, now), label))
+            if self._pending_backup_since is not None:
+                text = "다음 자동 백업: 진행 중인 작업이 끝나면 바로"
+            elif candidates:
+                text = "다음 자동 백업: " + min(candidates)[1]
+            else:
+                text = ("다음 자동 백업: 없음 "
+                        "(시각을 적거나 설정 탭에서 간격을 정하세요)")
+            if self.backup_next_var.get() != text:
+                self.backup_next_var.set(text)
+
         def _tick(self):
             now = time.time()
             # 재시작 예약
@@ -3840,12 +4193,8 @@ def run_gui():
                 self.last_tps_poll = now
                 self.suppress_tps_until = now + 5
                 self._write_stdin(TPS_COMMAND)
-            # 자동 백업
-            hours = float(self.cfg.get("auto_backup_hours", 0) or 0)
-            if hours and not self.busy \
-                    and now - self.last_backup_at >= hours * 3600:
-                self.log("[백업] 자동 백업 시작", "system")
-                self.on_backup()
+            # 자동 백업 (지정 시각 + 간격)
+            self._check_auto_backup(now)
             # 정기 재시작
             sched = (self.cfg.get("scheduled_restart_time") or "").strip()
             if sched and self.state == "running":
@@ -3913,7 +4262,9 @@ def run_gui():
             self.info_var.set(
                 f"업타임 {uptime} · 플레이어 {len(self.players)}"
                 f"{'/' + str(self.max_players) if self.max_players else ''}"
-                f" · TPS {tps_txt}")
+                f" · TPS {tps_txt}"
+                + (" · ⚠ TPS 저하" if self.tps_alert.alerting else ""))
+            self._refresh_backup_next()
             # 플레이어 목록
             current = list(self.player_list.get(0, "end"))
             names = sorted(self.players)
@@ -3936,6 +4287,17 @@ def run_gui():
                 used, total, pct = cache["sys_ram"]
                 lines.append(f"시스템 RAM: {human_bytes(used)} / "
                              f"{human_bytes(total)} ({pct:.0f}%)")
+            try:
+                threshold = float(
+                    self.cfg.get("tps_alert_threshold", 18.0) or 0)
+            except (TypeError, ValueError):
+                threshold = 18.0
+            if threshold <= 0:
+                lines.append("TPS 알림: 끔")
+            elif self.tps_alert.alerting:
+                lines.append(f"TPS 알림: ⚠ 저하 중 (기준 {threshold:.1f})")
+            else:
+                lines.append(f"TPS 알림: 정상 (기준 {threshold:.1f})")
             if self.cfg.get("last_pack_version"):
                 lines.append(f"모드팩 버전: {self.cfg['last_pack_version']}")
             self.monitor_var.set("\n".join(lines))
