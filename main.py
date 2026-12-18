@@ -5,7 +5,7 @@ Raks Create Server — 서버 런처/모니터
 
 Minecraft 1.21.1 / NeoForge 모드팩 서버를 관리하는 GUI 프로그램.
 - 서버 시작/중지/재시작, 콘솔, 유저 채팅/유저 명령어만 따로 보는 탭,
-  플레이어/TPS/RAM 모니터링
+  유저 채팅 탭에서 [관리자] 메시지를 게임으로 전송, 플레이어/TPS/RAM 모니터링
 - 월드 백업(수동/간격/지정 시각 자동), 크래시 자동 재시작, 정기 재시작,
   TPS 저하 알림(연속 측정·쿨다운·회복 알림)
 - BroRaks/Create 모드팩(pack.zip) 동기화
@@ -878,6 +878,44 @@ def parse_chat_line(line):
             "name": name, "text": m.group("message")}
 
 
+# 관리자 채팅은 바닐라 채팅과 같은 길이로 제한한다. 입력칸에서 붙여넣은
+# 줄바꿈이 서버 stdin의 다음 명령으로 실행되지 않도록 한 줄로 정규화한다.
+ADMIN_CHAT_MAX_LENGTH = 256
+
+
+def normalize_admin_chat_message(text):
+    """관리자 채팅 입력 -> 한 줄 메시지 (빈 입력이면 빈 문자열)."""
+    if text is None:
+        return ""
+    message = re.sub(r"[\r\n\t\f\v]+", " ", str(text))
+    message = re.sub(r"[\x00-\x1f\x7f]", "", message).strip()
+    return message[:ADMIN_CHAT_MAX_LENGTH].rstrip()
+
+
+def build_admin_chat_command(text):
+    """관리자 채팅 입력 -> 서버 콘솔 명령. 빈 입력이면 None.
+
+    say의 인자로 넣으므로 내용이 '/'로 시작해도 별도 명령으로 실행되지
+    않는다. 게임 안에서는 '[Server] [관리자] 내용'으로 보인다.
+    """
+    message = normalize_admin_chat_message(text)
+    if not message:
+        return None
+    return f"say [관리자] {message}"
+
+
+def admin_chat_entry(text, when=None):
+    """전송한 관리자 채팅을 유저 채팅 탭에 남길 항목으로 만든다.
+
+    say 로그 줄은 [Server] 공지라 parse_chat_line이 제외하므로, 전송에
+    성공한 경우에만 이 항목을 로컬로 추가해 중복 없이 보여준다.
+    """
+    moment = when or datetime.now()
+    return {"kind": "chat", "time": moment.strftime("%H:%M:%S"),
+            "name": "관리자",
+            "text": normalize_admin_chat_message(text), "admin": True}
+
+
 def parse_user_command(line):
     """서버 로그 줄 -> 유저 명령어 dict 또는 None.
 
@@ -896,6 +934,8 @@ def format_log_entry(entry):
     stamp = f"[{entry['time']}] " if entry.get("time") else ""
     if entry.get("kind") == "command":
         return f"{stamp}{entry['name']}: {entry['text']}"
+    if entry.get("admin"):
+        return f"{stamp}[{entry['name']}] {entry['text']}"
     return f"{stamp}<{entry['name']}> {entry['text']}"
 
 
@@ -2521,6 +2561,8 @@ def run_gui():
             self._last_progress_at = 0.0
             self.cmd_history = []
             self.cmd_hist_idx = None
+            self.admin_chat_history = []
+            self.admin_chat_hist_idx = None
             # 유저 채팅/명령어 탭 상태 (kind -> 항목 목록/위젯 묶음)
             self._log_views = {}
             self.suppress_tps_until = 0
@@ -2648,7 +2690,9 @@ def run_gui():
             self._build_log_view_tab(nb, "chat", "유저 채팅",
                                      "아직 유저 채팅이 없습니다. "
                                      "서버가 켜진 뒤 오간 일반 채팅만 "
-                                     "여기에 모입니다.")
+                                     "여기에 모입니다. 아래 입력칸에서 "
+                                     "[관리자] 메시지를 게임으로 보낼 수 "
+                                     "있습니다.")
             self._build_log_view_tab(nb, "command", "유저 명령어",
                                      "아직 유저 명령어가 없습니다. "
                                      "플레이어가 친 /명령만 여기에 "
@@ -2737,9 +2781,34 @@ def run_gui():
             text.pack(fill="both", expand=True)
             text.tag_configure("time", foreground=DIM)
             text.tag_configure("name", foreground=CHAT)
+            text.tag_configure("admin_name", foreground=WARN,
+                               font=("Malgun Gothic", 10, "bold"))
             text.tag_configure("cmd", foreground=WARN)
             text.tag_configure("body", foreground=FG)
             text.tag_configure("empty", foreground=DIM)
+            if kind == "chat":
+                # 관리자 채팅 입력은 별도 탭을 만들지 않고 유저 채팅
+                # 탭 하단에 둔다. Enter/버튼으로 게임에 전송한다.
+                row = ttk.Frame(tab)
+                row.pack(fill="x", pady=(6, 0))
+                ttk.Label(row, text="[관리자]",
+                          font=("Malgun Gothic", 10, "bold")).pack(
+                              side="left", padx=(0, 6))
+                self.admin_chat_var = tk.StringVar()
+                self.admin_chat_entry = ttk.Entry(
+                    row, textvariable=self.admin_chat_var)
+                self.admin_chat_entry.pack(side="left", fill="x",
+                                           expand=True)
+                self.admin_chat_entry.bind(
+                    "<Return>", lambda e: self.on_send_admin_chat())
+                self.admin_chat_entry.bind(
+                    "<Up>", lambda e: self._admin_chat_hist_move(-1))
+                self.admin_chat_entry.bind(
+                    "<Down>", lambda e: self._admin_chat_hist_move(1))
+                ttk.Button(row, text="게임으로 전송",
+                           style="Accent.TButton",
+                           command=self.on_send_admin_chat).pack(
+                               side="left", padx=(6, 0))
             view = {"tab": tab, "title": title, "text": text,
                     "entries": [], "search_var": search_var,
                     "count_var": count_var, "autoscroll": autoscroll,
@@ -2762,6 +2831,9 @@ def run_gui():
             if entry.get("kind") == "command":
                 text.insert("end", f"{entry['name']}: ", "name")
                 text.insert("end", entry["text"] + "\n", "cmd")
+            elif entry.get("admin"):
+                text.insert("end", f"[{entry['name']}] ", "admin_name")
+                text.insert("end", entry["text"] + "\n", "body")
             else:
                 text.insert("end", f"<{entry['name']}> ", "name")
                 text.insert("end", entry["text"] + "\n", "body")
@@ -3289,6 +3361,40 @@ def run_gui():
             self.cmd_hist_idx = None
             self.cmd_var.set("")
             self.send_command(cmd)
+
+        def _admin_chat_hist_move(self, delta):
+            if not self.admin_chat_history:
+                return "break"
+            if self.admin_chat_hist_idx is None:
+                self.admin_chat_hist_idx = len(self.admin_chat_history)
+            self.admin_chat_hist_idx = max(
+                0, min(len(self.admin_chat_history),
+                       self.admin_chat_hist_idx + delta))
+            if self.admin_chat_hist_idx < len(self.admin_chat_history):
+                self.admin_chat_var.set(
+                    self.admin_chat_history[self.admin_chat_hist_idx])
+            else:
+                self.admin_chat_var.set("")
+            return "break"
+
+        def on_send_admin_chat(self):
+            message = normalize_admin_chat_message(
+                self.admin_chat_var.get())
+            command = build_admin_chat_command(message)
+            if not command:
+                return
+            # 서버가 꺼져 있으면 입력 내용을 지우지 않아 다시 보낼 수
+            # 있게 한다. 성공(전송 큐 등록)했을 때만 탭에 남긴다.
+            if not self.send_command(command):
+                self.admin_chat_entry.focus_set()
+                return
+            if (not self.admin_chat_history
+                    or self.admin_chat_history[-1] != message):
+                self.admin_chat_history.append(message)
+            self.admin_chat_hist_idx = None
+            self.admin_chat_var.set("")
+            self._add_log_entry(admin_chat_entry(message))
+            self.admin_chat_entry.focus_set()
 
         def _write_stdin(self, cmd):
             """서버 stdin 쓰기는 전용 스레드가 한다.
