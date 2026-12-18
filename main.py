@@ -242,6 +242,109 @@ def heap_gb_of(cfg):
     return ram_min, ram_max
 
 
+# ----------------------------------------------------------------------
+# server.properties 시야/시뮬레이션 거리 최적화
+# 5600X + RAM 128GB(힙 16GB) + 10명 + Create 모드팩 기준.
+# 바닐라 기본값은 둘 다 10 (플레이어당 21x21=441청크 로드/틱).
+# - view-distance 8: 17x17=289청크(-35%). 128블록까지 보이므로
+#   체감 시야는 유지하면서 청크 전송/로딩 부하를 줄인다.
+# - simulation-distance 6: 13x13=169청크만 틱(-62%). Create 기계/
+#   몹/레드스톤 틱이 서버 CPU의 주 부하라 여기가 핵심이다.
+#   96블록 반경 안 공장은 그대로 돌고, 포스로드 청크는 거리와
+#   무관하게 틱하므로 FTB 포스로드 공장은 영향받지 않는다.
+# 서버 시작 직전 server_dir/server.properties의 두 키만 직접
+# 고친다. 나머지 줄/주석/순서는 그대로 보존하고, 바뀌는 경우에만
+# server.properties.createserver.bak 백업을 남긴다.
+# 설정 탭에서 값 변경/끄기 가능.
+# ----------------------------------------------------------------------
+OPTIMAL_VIEW_DISTANCE = 8
+OPTIMAL_SIMULATION_DISTANCE = 6
+
+
+def _clamp_distance(value, default):
+    try:
+        return max(2, min(32, int(float(value))))
+    except (TypeError, ValueError):
+        return default
+
+
+def apply_view_simulation_distances(server_dir, view_distance,
+                                    simulation_distance):
+    """server.properties의 view/simulation-distance만 직접 수정.
+
+    반환 dict: path, created, changed, old_view, old_sim, view, sim.
+    파일이 없으면 두 키만 담은 파일로 새로 만든다(나머지 항목은
+    서버가 기본값으로 채운다). 중복 키는 첫 줄만 남기고 제거한다
+    (Java properties는 마지막 값이 이기므로 중복을 남기면 안 된다).
+    """
+    view = _clamp_distance(view_distance, OPTIMAL_VIEW_DISTANCE)
+    sim = _clamp_distance(simulation_distance,
+                          OPTIMAL_SIMULATION_DISTANCE)
+    path = os.path.join(server_dir, "server.properties")
+    targets = {"view-distance": view, "simulation-distance": sim}
+    old = {"view-distance": None, "simulation-distance": None}
+    created = not os.path.isfile(path)
+    lines = []
+    if not created:
+        with open(path, "r", encoding="utf-8", errors="replace",
+                  newline="") as f:
+            lines = f.read().splitlines()
+    seen = set()
+    out = []
+    for line in lines:
+        stripped = line.strip()
+        key = None
+        if stripped and not stripped.startswith(("#", "!")):
+            m = re.match(r"([A-Za-z0-9_.-]+)\s*[=:]\s*(.*)$", stripped)
+            if m and m.group(1) in targets:
+                key = m.group(1)
+                old[key] = m.group(2).strip()
+        if key is None:
+            out.append(line)
+        elif key not in seen:
+            seen.add(key)
+            out.append(f"{key}={targets[key]}")
+        # 중복 키 줄은 버린다
+    for key in ("view-distance", "simulation-distance"):
+        if key not in seen:
+            out.append(f"{key}={targets[key]}")
+    new_text = "\n".join(out) + "\n"
+    changed = created
+    if not created:
+        with open(path, "r", encoding="utf-8", errors="replace",
+                  newline="") as f:
+            changed = f.read().replace("\r\n", "\n") != new_text
+    if changed:
+        if not created:
+            shutil.copyfile(path, path + ".createserver.bak")
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write(new_text)
+        if not created:
+            try:
+                shutil.copymode(path, tmp)
+            except OSError:
+                pass
+        os.replace(tmp, path)
+    return {"path": path, "created": created, "changed": changed,
+            "old_view": old["view-distance"],
+            "old_sim": old["simulation-distance"],
+            "view": view, "sim": sim}
+
+
+def apply_server_properties_optimization(cfg):
+    """설정이 켜져 있으면 server.properties 최적화 적용, 아니면 None."""
+    if not cfg.get("view_distance_optimization", True):
+        return None
+    server_dir = (cfg.get("server_dir") or "").strip()
+    if not server_dir or not os.path.isdir(server_dir):
+        return None
+    return apply_view_simulation_distances(
+        server_dir,
+        cfg.get("view_distance", OPTIMAL_VIEW_DISTANCE),
+        cfg.get("simulation_distance", OPTIMAL_SIMULATION_DISTANCE))
+
+
 DEFAULT_CONFIG = {
     "server_dir": "",
     "java_path": "java",
@@ -252,6 +355,9 @@ DEFAULT_CONFIG = {
     "ram_max_gb": 16,
     "extra_jvm_args": " ".join(aikar_jvm_args(16)),
     "aikar_flags": True,   # Aikar 최적화 + Xms=Xmx (설정에서 끌 수 있음)
+    "view_distance_optimization": True,  # 시작 시 server.properties 직접 수정
+    "view_distance": OPTIMAL_VIEW_DISTANCE,            # 시야 거리 (청크)
+    "simulation_distance": OPTIMAL_SIMULATION_DISTANCE,  # 시뮬레이션 거리 (청크)
     "auto_restart_crash": True,
     "auto_restart_delay_sec": 10,
     "scheduled_restart_time": "",   # "04:00" 형식, 비우면 끔
@@ -2312,6 +2418,9 @@ def run_gui():
                 ("ram_min_gb", "최소 RAM (GB)", "entry"),
                 ("ram_max_gb", "최대 RAM (GB)", "entry"),
                 ("extra_jvm_args", "추가 JVM 인자", "entry"),
+                ("view_distance", "시야 거리 view-distance (청크)", "entry"),
+                ("simulation_distance",
+                 "시뮬레이션 거리 simulation-distance (청크)", "entry"),
                 ("auto_restart_delay_sec", "크래시 재시작 대기 (초)", "entry"),
                 ("scheduled_restart_time", "정기 재시작 시각 (HH:MM, 비우면 끔)",
                  "entry"),
@@ -2352,35 +2461,43 @@ def run_gui():
                 text="JVM 최적화 (Aikar flags + 최소/최대 RAM 동일 적용)",
                 variable=self.var_aikar).grid(
                     row=r + 2, column=1, sticky="w", pady=2)
+            self.var_view_opt = tk.BooleanVar(
+                value=bool(self.cfg.get("view_distance_optimization",
+                                        True)))
+            ttk.Checkbutton(
+                tab,
+                text="시작 시 server.properties 시야/시뮬레이션 거리 적용",
+                variable=self.var_view_opt).grid(
+                    row=r + 3, column=1, sticky="w", pady=2)
             ttk.Label(tab, text="수동 제외 패턴 (한 줄에 하나, 예: *sodium*)"
-                      ).grid(row=r + 3, column=0, sticky="nw", pady=4)
+                      ).grid(row=r + 4, column=0, sticky="nw", pady=4)
             self.exclude_text = scrolledtext.ScrolledText(
                 tab, height=4, bg=PANEL, fg=FG, insertbackground=FG,
                 font=("Malgun Gothic", 10))
-            self.exclude_text.grid(row=r + 3, column=1, sticky="ew", pady=4,
+            self.exclude_text.grid(row=r + 4, column=1, sticky="ew", pady=4,
                                    padx=6)
             self.exclude_text.insert(
                 "1.0", "\n".join(self.cfg.get("sync_exclude_patterns") or []))
             ttk.Label(tab, text="강제 포함 패턴 (제외보다 우선)").grid(
-                row=r + 4, column=0, sticky="nw", pady=4)
+                row=r + 5, column=0, sticky="nw", pady=4)
             self.include_text = scrolledtext.ScrolledText(
                 tab, height=3, bg=PANEL, fg=FG, insertbackground=FG,
                 font=("Malgun Gothic", 10))
-            self.include_text.grid(row=r + 4, column=1, sticky="ew", pady=4,
+            self.include_text.grid(row=r + 5, column=1, sticky="ew", pady=4,
                                    padx=6)
             self.include_text.insert(
                 "1.0", "\n".join(self.cfg.get("force_include_patterns") or []))
             ttk.Button(tab, text="설정 저장", style="Accent.TButton",
                        command=self.on_save_settings).grid(
-                           row=r + 5, column=1, sticky="w", pady=8)
+                           row=r + 6, column=1, sticky="w", pady=8)
             ttk.Label(tab, text="설치된 NeoForge").grid(
-                row=r + 6, column=0, sticky="w", pady=2)
+                row=r + 7, column=0, sticky="w", pady=2)
             self.neoforge_var = tk.StringVar(value="확인 중...")
             ttk.Label(tab, textvariable=self.neoforge_var).grid(
-                row=r + 6, column=1, sticky="w", pady=2, padx=6)
+                row=r + 7, column=1, sticky="w", pady=2, padx=6)
             ttk.Button(tab, text="NeoForge 업데이트",
                        command=self.on_neoforge_update).grid(
-                           row=r + 6, column=2, pady=2)
+                           row=r + 7, column=2, pady=2)
             self._refresh_neoforge_label()
 
         def _browse(self, key, kind):
@@ -2399,7 +2516,8 @@ def run_gui():
                 val = var.get().strip()
                 if key in ("ram_min_gb", "ram_max_gb",
                            "auto_restart_delay_sec", "backup_keep",
-                           "tps_poll_sec"):
+                           "tps_poll_sec", "view_distance",
+                           "simulation_distance"):
                     try:
                         val = int(float(val))
                     except ValueError:
@@ -2413,6 +2531,13 @@ def run_gui():
             cfg["auto_restart_crash"] = bool(self.var_auto_restart.get())
             cfg["sync_backup_old_mods"] = bool(self.var_sync_backup.get())
             cfg["aikar_flags"] = bool(self.var_aikar.get())
+            cfg["view_distance"] = _clamp_distance(
+                cfg.get("view_distance"), OPTIMAL_VIEW_DISTANCE)
+            cfg["simulation_distance"] = _clamp_distance(
+                cfg.get("simulation_distance"),
+                OPTIMAL_SIMULATION_DISTANCE)
+            cfg["view_distance_optimization"] = bool(
+                self.var_view_opt.get())
             cfg["sync_exclude_patterns"] = [
                 ln.strip() for ln in
                 self.exclude_text.get("1.0", "end").splitlines() if ln.strip()]
@@ -2721,6 +2846,21 @@ def run_gui():
             self.pending_restart_at = None
             cfg = self.collect_settings()
             save_config(cfg)
+            # server.properties 시야/시뮬레이션 거리 직접 수정.
+            # 실패해도 서버 시작은 막지 않고 로그로만 알린다.
+            try:
+                applied = apply_server_properties_optimization(cfg)
+                if applied:
+                    self.log(
+                        "[최적화] server.properties "
+                        f"view-distance {applied['old_view']} -> "
+                        f"{applied['view']}, simulation-distance "
+                        f"{applied['old_sim']} -> {applied['sim']}"
+                        + (" (파일 새로 만듦)" if applied["created"]
+                           else ""), "system")
+            except Exception as e:
+                self.log(f"[최적화] server.properties 수정 실패: {e}",
+                         "warn")
             try:
                 cmd, desc = build_launch_command(cfg)
             except ValueError as e:
