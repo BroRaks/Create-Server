@@ -4,7 +4,7 @@
 Raks Create Server — 서버 런처/모니터
 
 Minecraft 1.21.1 / NeoForge 모드팩 서버를 관리하는 GUI 프로그램.
-- 서버 시작/중지/재시작, 콘솔, 유저 채팅/유저 명령어만 따로 보는 탭,
+- 서버 시작/중지/재시작, 콘솔, 유저 채팅/유저 명령어/접속내역만 따로 보는 탭,
   유저 채팅 탭 오른쪽 접속 중 유저 리스트(실시간 갱신)와 [관리자] 메시지 전송,
   플레이어/TPS/RAM 모니터링
 - 월드 백업(수동/간격/지정 시각 자동), 크래시 자동 재시작, 정기 재시작,
@@ -35,7 +35,7 @@ import zipfile
 from datetime import datetime, timedelta
 
 APP_NAME = "Raks Create Server"
-APP_VERSION = "1.0.12"
+APP_VERSION = "1.0.13"
 UPDATE_REPO = "BroRaks/Create-Server"   # 자가 업데이트 확인 레포
 PACK_REPO = "BroRaks/Create"            # 모드팩(pack.zip) 레포
 ZIP_ASSET_NAME = "CreateServer.zip"     # onedir 배포 자산 (워크플로와 일치)
@@ -1111,14 +1111,118 @@ def parse_user_command(line):
             "name": m.group("name"), "text": m.group("command").strip()}
 
 
+def parse_presence_line(line, when=None):
+    """서버 로그 줄 -> 접속/퇴장 항목 dict 또는 None.
+
+    반환: {"kind": "presence", "date": "YYYY-MM-DD",
+           "time": "HH:MM:SS", "name": 이름,
+           "event": "join"|"leave", "text": "접속"|"퇴장"}
+    로그 줄에는 시각만 있어 날짜는 수신 시점(when, 기본 지금)으로
+    붙인다. 접속내역은 앱을 껐다 켜도 봐야 해서 날짜까지 남긴다.
+    """
+    m = RE_JOIN.search(line)
+    event, text = "join", "접속"
+    if not m:
+        m = RE_LEAVE.search(line)
+        event, text = "leave", "퇴장"
+    if not m:
+        return None
+    moment = when or datetime.now()
+    return {"kind": "presence",
+            "date": moment.strftime("%Y-%m-%d"),
+            "time": m.group("time") or moment.strftime("%H:%M:%S"),
+            "name": m.group("name"), "event": event, "text": text}
+
+
+def format_duration(seconds):
+    """초 -> '1시간 23분' / '5분 12초' / '42초'."""
+    total = max(0, int(seconds))
+    hours, rest = divmod(total, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours}시간 {minutes}분"
+    if minutes:
+        return f"{minutes}분 {secs}초"
+    return f"{secs}초"
+
+
 def format_log_entry(entry):
-    """채팅/명령어 항목 한 줄 표시 문자열 (복사/검색 공용)."""
+    """채팅/명령어/접속내역 항목 한 줄 표시 문자열 (복사/검색 공용)."""
+    if entry.get("kind") == "presence":
+        stamp = f"[{entry.get('date', '')} {entry.get('time', '')}] "
+        line = f"{stamp}{entry['name']} {entry['text']}"
+        if entry.get("duration"):
+            line += f" (접속 시간 {entry['duration']})"
+        return line
     stamp = f"[{entry['time']}] " if entry.get("time") else ""
     if entry.get("kind") == "command":
         return f"{stamp}{entry['name']}: {entry['text']}"
     if entry.get("admin"):
         return f"{stamp}[{entry['name']}] {entry['text']}"
     return f"{stamp}<{entry['name']}> {entry['text']}"
+
+
+# 접속내역은 채팅/명령어와 달리 앱을 껐다 켜도 남아야 해서
+# exe 옆 logs/join-history.log에 한 줄씩 쌓고, 시작할 때 최근
+# 항목을 읽어 탭에 채운다. 콘솔 로그 정리(_prune)는 console-*.log만
+# 지우므로 이 파일은 건드리지 않는다.
+PRESENCE_HISTORY_NAME = "join-history.log"
+PRESENCE_HISTORY_LOAD_LIMIT = 1000
+_RE_PRESENCE_HISTORY = re.compile(
+    r"^\[(?P<date>\d{4}-\d{2}-\d{2}) (?P<time>\d{2}:\d{2}:\d{2})\]\s+"
+    r"(?P<name>\w{1,16}) (?P<text>접속|퇴장)"
+    r"(?: \(접속 시간 (?P<duration>[^)]+)\))?$")
+
+
+def presence_history_path(base_dir=None):
+    return os.path.join(base_dir or app_dir(), LOG_DIR_NAME,
+                        PRESENCE_HISTORY_NAME)
+
+
+def append_presence_history(entry, path=None):
+    """접속/퇴장 항목을 내역 파일에 한 줄 추가. 실패해도 조용히 넘어간다."""
+    try:
+        target = path or presence_history_path()
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "a", encoding="utf-8") as f:
+            f.write(format_log_entry(entry) + "\n")
+    except OSError:
+        pass
+
+
+def load_presence_history(path=None,
+                          limit=PRESENCE_HISTORY_LOAD_LIMIT):
+    """내역 파일에서 최근 limit개 항목을 읽어 온다 (없으면 빈 목록)."""
+    try:
+        with open(path or presence_history_path(),
+                  encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return []
+    entries = []
+    for line in lines[-limit:]:
+        m = _RE_PRESENCE_HISTORY.match(line.strip())
+        if not m:
+            continue
+        entry = {"kind": "presence", "date": m.group("date"),
+                 "time": m.group("time"), "name": m.group("name"),
+                 "event": "join" if m.group("text") == "접속" else "leave",
+                 "text": m.group("text")}
+        if m.group("duration"):
+            entry["duration"] = m.group("duration")
+        entries.append(entry)
+    return entries
+
+
+def clear_presence_history(path=None):
+    """내역 파일을 비운다 (접속내역 탭 [비우기]용)."""
+    try:
+        target = path or presence_history_path()
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "w", encoding="utf-8"):
+            pass
+    except OSError:
+        pass
 
 
 def classify_line(line):
@@ -2745,8 +2849,11 @@ def run_gui():
             self.cmd_hist_idx = None
             self.admin_chat_history = []
             self.admin_chat_hist_idx = None
-            # 유저 채팅/명령어 탭 상태 (kind -> 항목 목록/위젯 묶음)
+            # 유저 채팅/명령어/접속내역 탭 상태 (kind -> 항목 목록/위젯 묶음)
             self._log_views = {}
+            # 접속 시각 (이름 -> datetime). 퇴장 시 접속 시간 계산용.
+            # 리더 스레드에서만 읽고 쓴다.
+            self._join_times = {}
             # 유저 채팅 탭 오른쪽 접속 중 유저 리스트 위젯
             # (_build_log_view_tab에서 채워진다)
             self.chat_player_list = None
@@ -2883,6 +2990,11 @@ def run_gui():
                                      "아직 유저 명령어가 없습니다. "
                                      "플레이어가 친 /명령만 여기에 "
                                      "모입니다.")
+            self._build_log_view_tab(nb, "presence", "접속내역",
+                                     "아직 접속내역이 없습니다. "
+                                     "플레이어가 접속/퇴장하면 날짜·시각과 "
+                                     "함께 여기에 남고, 앱을 껐다 켜도 "
+                                     "최근 내역이 그대로 보입니다.")
             self._build_monitor_tab(nb)
             self._build_backup_tab(nb)
             self._build_settings_tab(nb)
@@ -3015,6 +3127,10 @@ def run_gui():
             text.tag_configure("admin_name", foreground=WARN,
                                font=("Malgun Gothic", 10, "bold"))
             text.tag_configure("cmd", foreground=WARN)
+            text.tag_configure("join", foreground=ACCENT,
+                               font=("Malgun Gothic", 10, "bold"))
+            text.tag_configure("leave", foreground=DIM,
+                               font=("Malgun Gothic", 10, "bold"))
             text.tag_configure("body", foreground=FG)
             text.tag_configure("empty", foreground=DIM)
             if kind == "chat":
@@ -3040,7 +3156,10 @@ def run_gui():
                            command=self.on_send_admin_chat).pack(
                                side="left", padx=(6, 0))
             view = {"tab": tab, "title": title, "text": text,
-                    "entries": [], "search_var": search_var,
+                    # 접속내역은 지난 실행분까지 파일에서 읽어 채운다
+                    "entries": (load_presence_history()
+                                if kind == "presence" else []),
+                    "search_var": search_var,
                     "count_var": count_var, "autoscroll": autoscroll,
                     "empty_text": empty_text, "shown": 0}
             self._log_views[kind] = view
@@ -3084,6 +3203,20 @@ def run_gui():
 
         def _insert_log_entry(self, view, entry):
             text = view["text"]
+            if entry.get("kind") == "presence":
+                text.insert("end",
+                            f"[{entry.get('date', '')} "
+                            f"{entry.get('time', '')}] ", "time")
+                text.insert("end", f"{entry['name']} ", "name")
+                text.insert("end", entry["text"],
+                            "join" if entry.get("event") == "join"
+                            else "leave")
+                if entry.get("duration"):
+                    text.insert(
+                        "end",
+                        f" (접속 시간 {entry['duration']})", "time")
+                text.insert("end", "\n", "body")
+                return
             if entry.get("time"):
                 text.insert("end", f"[{entry['time']}] ", "time")
             if entry.get("kind") == "command":
@@ -3167,6 +3300,9 @@ def run_gui():
             view = self._log_views.get(kind)
             if view:
                 view["entries"] = []
+                if kind == "presence":
+                    # 파일까지 비워야 재실행 때 되살아나지 않는다
+                    clear_presence_history()
                 self._render_log_view(kind)
 
         def _copy_log_view(self, kind):
@@ -3878,6 +4014,7 @@ def run_gui():
                 return
             self.started_at = time.time()
             self.players.clear()
+            self._join_times.clear()
             self._refresh_chat_player_list()
             self.tps = None
             self.tps_alert.reset()
@@ -3952,12 +4089,25 @@ def run_gui():
                         self.tick_ms = tps_info[1]
                 if time.time() < self.suppress_tps_until:
                     return
-            join = parse_join(line)
+            presence = parse_presence_line(line)
+            join = presence["name"] if presence and \
+                presence["event"] == "join" else None
+            leave = presence["name"] if presence and \
+                presence["event"] == "leave" else None
             if join:
                 self.players.add(join)
-            leave = parse_leave(line)
+                self._join_times[join] = datetime.now()
             if leave:
                 self.players.discard(leave)
+                joined_at = self._join_times.pop(leave, None)
+                if joined_at is not None:
+                    presence["duration"] = format_duration(
+                        (datetime.now() - joined_at).total_seconds())
+            if presence:
+                # 접속내역 탭 + 파일에 남긴다 (리더 스레드라 UI는 큐로)
+                append_presence_history(presence)
+                self._ui_call(
+                    lambda e=presence: self._add_log_entry(e))
             lst = parse_list(line)
             if lst:
                 _cur, mx, names = lst
@@ -3984,6 +4134,7 @@ def run_gui():
             self.proc = None
             self.started_at = None
             self.players.clear()
+            self._join_times.clear()
             self._refresh_chat_player_list()
             self.tps = None
             self.tps_alert.reset()
