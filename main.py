@@ -481,7 +481,7 @@ def apply_server_properties_optimization(cfg):
 
 # ----------------------------------------------------------------------
 # FTB Chunks 월드 설정 강제 동기화
-# 팩 config/ftbchunks-world.snbt(클레임 128 / 포스로드 8)를 넣어도
+# 팩 config/ftbchunks-world.snbt(클레임 18 / 포스로드 6)를 넣어도
 # <월드>/serverconfig/ftbchunks-world.snbt 가 이미 있으면 그쪽이
 # 우선해서, 인당 512/32 같은 옛 값이 그대로 남는다. 그래서 서버
 # 시작 직전 월드 쪽 파일의 아래 키만 팩 값으로 직접 맞춘다.
@@ -493,10 +493,10 @@ FTB_WORLD_TARGETS = (
     # (섹션, 키, 값) 섹션 None = 최상위
     (None, "location_mode_override", "true"),
     (None, "long_range_tracker_interval", "40"),
-    ("claiming", "max_claimed_chunks", "128"),
+    ("claiming", "max_claimed_chunks", "18"),
     ("claiming", "party_limit_mode", '"sum"'),
     ("claiming", "hard_team_claim_limit", "512"),
-    ("force_loading", "max_force_loaded_chunks", "8"),
+    ("force_loading", "max_force_loaded_chunks", "6"),
     ("force_loading", "hard_team_force_limit", "32"),
     ("force_loading", "force_load_mode", '"never"'),
     ("force_loading", "max_idle_days_before_unforce", "14.0d"),
@@ -660,7 +660,7 @@ DEFAULT_CONFIG = {
     "extra_jvm_args": " ".join(aikar_jvm_args(16)),
     "aikar_flags": True,   # Aikar 최적화 + Xms=Xmx (설정에서 끌 수 있음)
     "view_distance_optimization": True,  # 시작 시 server.properties 최적화 직접 수정
-    "ftb_world_config_sync": True,  # 시작 시 월드 FTB 청크 설정을 팩 값(128/8)으로 맞춤
+    "ftb_world_config_sync": True,  # 시작 시 월드 FTB 청크 설정을 팩 값(18/6)으로 맞춤
     "view_distance": OPTIMAL_VIEW_DISTANCE,            # 시야 거리 (청크)
     "simulation_distance": OPTIMAL_SIMULATION_DISTANCE,  # 시뮬레이션 거리 (청크)
     "max_players": OPTIMAL_MAX_PLAYERS,  # 최대 인원 (10명 + 여유 2)
@@ -3967,7 +3967,7 @@ def run_gui():
                 self.log(f"[최적화] server.properties 수정 실패: {e}",
                          "warn")
             # FTB 청크 월드 설정(serverconfig)이 팩 설정을 덮으므로
-            # 시작 직전 팩 값(클레임 128/포스로드 8)으로 맞춘다.
+            # 시작 직전 팩 값(클레임 18/포스로드 6)으로 맞춘다.
             try:
                 ftb = apply_ftb_world_config_sync(cfg)
                 if ftb:
