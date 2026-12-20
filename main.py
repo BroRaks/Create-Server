@@ -2861,6 +2861,9 @@ def run_gui():
             self.suppress_tps_until = 0
             self.pending_restart_at = None
             self.restart_reason = ""
+            # 사용자가 직접 끈 종료인지 표시. 강제 종료는 exit code가
+            # 비정상으로 나와도 크래시 자동 재시작 대상이 아니다.
+            self._intentional_stop = False
             self.last_backup_at = time.time()
             self._backup_times_done = set()   # 실행한 예약 백업 키
             self._pending_backup_since = None  # 작업 중이라 미뤄진 예약 백업
@@ -3941,6 +3944,7 @@ def run_gui():
                     "서버 시작", lambda: self.on_start(auto=True))
                 return
             self.pending_restart_at = None
+            self._intentional_stop = False
             cfg = self.collect_settings()
             save_config(cfg)
             # server.properties 최적화 값 직접 수정. 바뀐 항목을
@@ -4130,7 +4134,9 @@ def run_gui():
                     lambda e=entry: self._add_log_entry(e))
 
         def _on_process_exit(self, code):
-            was_stopping = self.state == "stopping"
+            was_stopping = (self.state == "stopping"
+                            or self._intentional_stop)
+            self._intentional_stop = False
             self.proc = None
             self.started_at = None
             self.players.clear()
@@ -4172,6 +4178,7 @@ def run_gui():
 
         def on_stop(self):
             self.pending_restart_at = None
+            self._intentional_stop = True
             if self.proc and self.proc.poll() is None:
                 self._set_state("stopping")
                 self.send_command("stop")
@@ -4188,6 +4195,13 @@ def run_gui():
             self.pending_restart_at = None
             proc = self.proc
             if proc and proc.poll() is None:
+                # 종료 감지(_on_process_exit)가 크래시로 오인해
+                # 자동 재시작하지 않도록, 죽이기 전에 의도적 종료로
+                # 표시하고 상태도 종료 중으로 바꾼다.
+                self._intentional_stop = True
+                self._set_state("stopping")
+                self.log("[서버] 강제 종료합니다. "
+                         "자동 재시작하지 않습니다.", "warn")
                 # 프로세스 트리 열거/종료는 UI 스레드에서 하지 않는다.
                 # CREATE_NO_WINDOW와 무관하게 트리 종료는 그대로 동작한다.
                 def _kill():
