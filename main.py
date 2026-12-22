@@ -1822,11 +1822,18 @@ SYNC_DIRS = ["mods", "config", "kubejs", "defaultconfigs"]
 
 
 def fetch_pack_info():
-    """최신 릴리스에서 버전/manifest/pack.zip 정보 조회."""
+    """최신 릴리스에서 버전/manifest/pack.zip/server-pack.zip 정보 조회.
+
+    server-pack.zip(2026-12-22~): kubejs/server_scripts 전용 자산.
+    클라이언트 pack.zip에는 서버 스크립트가 더 이상 들어 있지 않으므로
+    동기화 때 이 자산을 함께 받아 서버 kubejs에 합친다. 없는 릴리스
+    (구버전)에서는 None — 기존 pack.zip만으로 동기화하는 폴백 경로.
+    """
     rel = github_latest_release(PACK_REPO)
     tag = rel.get("tag_name", "")
     manifest_asset = find_asset(rel, "manifest.json")
     pack_asset = find_asset(rel, "pack.zip")
+    server_pack_asset = find_asset(rel, "server-pack.zip")
     manifest = None
     if manifest_asset:
         try:
@@ -1838,7 +1845,8 @@ def fetch_pack_info():
         except Exception:
             manifest = None
     return {"tag": tag, "release": rel, "manifest": manifest,
-            "pack_asset": pack_asset}
+            "pack_asset": pack_asset,
+            "server_pack_asset": server_pack_asset}
 
 
 # ----------------------------------------------------------------------
@@ -2157,7 +2165,12 @@ def _apply_staged(server_dir, staging, replace_dirs, overlay_dirs,
 
 
 def _download_pack_zip(cfg, log_cb, progress_cb, label):
-    """최신 pack.zip 다운로드. (버전, 임시 zip 경로) 반환."""
+    """최신 pack.zip(+server-pack.zip) 다운로드.
+
+    반환: (버전, pack 임시 zip 경로, server-pack 임시 zip 경로 또는 None)
+    server-pack.zip이 없는 구버전 릴리스면 None을 돌려주고, 호출부는
+    기존처럼 pack.zip만으로 동기화한다(폴백 — 동기화가 깨지지 않음).
+    """
     server_dir = cfg.get("server_dir", "").strip()
     if not server_dir or not os.path.isdir(server_dir):
         raise ValueError("서버 폴더가 올바르지 않습니다.")
@@ -2170,7 +2183,52 @@ def _download_pack_zip(cfg, log_cb, progress_cb, label):
     download_file(info["pack_asset"]["browser_download_url"], tmp_zip,
                   progress_cb=lambda d, t: progress_cb and progress_cb(
                       d, t, "다운로드"))
-    return version, tmp_zip
+    tmp_server_zip = None
+    if info.get("server_pack_asset"):
+        tmp_server_zip = os.path.join(app_dir(),
+                                      "_server_pack_download.zip")
+        download_file(
+            info["server_pack_asset"]["browser_download_url"],
+            tmp_server_zip,
+            progress_cb=lambda d, t: progress_cb and progress_cb(
+                d, t, "다운로드"))
+        log_cb(f"[{label}] server-pack.zip(서버 전용 스크립트)도 받았습니다.")
+    else:
+        log_cb(f"[{label}] server-pack.zip이 없는 릴리스입니다. "
+               "pack.zip만으로 동기화합니다(구버전 폴백).")
+    return version, tmp_zip, tmp_server_zip
+
+
+def _stage_server_scripts(tmp_server_zip, staging, log_cb, progress_cb):
+    """server-pack.zip의 kubejs/server_scripts를 스테이징에 합친다.
+
+    반환: 넣은 파일 수. 자산이 없거나 비어 있으면 0.
+    클라이언트 pack.zip 쪽에 같은 경로가 있어도 서버 자산이 이긴다
+    (스테이징에 나중에 덮어씀).
+    """
+    if not tmp_server_zip or not os.path.isfile(tmp_server_zip):
+        return 0
+    with zipfile.ZipFile(tmp_server_zip) as z:
+        names = z.namelist()
+        entries = _extract_pack_entries(z, names, "", ["kubejs"])
+        entries = [(n, r) for n, r in entries
+                   if r.startswith("kubejs/server_scripts/")]
+        if not entries:
+            log_cb("[동기화] server-pack.zip에 "
+                   "kubejs/server_scripts가 없습니다.")
+            return 0
+        copied, _d, _a = _stage_entries(
+            z, entries, staging, log_cb, progress_cb, len(entries))
+    log_cb(f"[동기화] 서버 전용 스크립트 {copied}개를 합쳤습니다.")
+    return copied
+
+
+def _remove_tmp(path):
+    try:
+        if path:
+            os.remove(path)
+    except OSError:
+        pass
 
 
 def sync_pack(cfg, log_cb, progress_cb=None):
@@ -2181,9 +2239,10 @@ def sync_pack(cfg, log_cb, progress_cb=None):
     반환: 결과 dict {version, disabled:[(파일,이유)], ambiguous:[...], copied:int}
     """
     server_dir = cfg.get("server_dir", "").strip()
-    version, tmp_zip = _download_pack_zip(cfg, log_cb, progress_cb, "동기화")
+    version, tmp_zip, tmp_server_zip = _download_pack_zip(
+        cfg, log_cb, progress_cb, "동기화")
     result = {"version": version, "disabled": [], "ambiguous": [],
-              "copied": 0, "skipped_dirs": []}
+              "copied": 0, "skipped_dirs": [], "server_scripts": 0}
     manual_exclude = cfg.get("sync_exclude_patterns") or []
     force_include = cfg.get("force_include_patterns") or []
     staging = os.path.join(
@@ -2212,6 +2271,12 @@ def sync_pack(cfg, log_cb, progress_cb=None):
                 mod_decider=_decide)
             result.update(copied=copied, disabled=disabled,
                           ambiguous=ambiguous)
+        # 서버 전용 스크립트(server-pack.zip)를 같은 스테이징에 합친 뒤
+        # kubejs 폴더 통째 교체가 한 번에 적용되게 한다
+        result["server_scripts"] = _stage_server_scripts(
+            tmp_server_zip, staging, log_cb, progress_cb)
+        if result["server_scripts"] and "kubejs" not in present_dirs:
+            present_dirs.add("kubejs")
         _apply_staged(
             server_dir, staging,
             replace_dirs=[d for d in ("mods", "kubejs")
@@ -2222,10 +2287,8 @@ def sync_pack(cfg, log_cb, progress_cb=None):
             log_cb=log_cb, label="동기화")
     finally:
         shutil.rmtree(staging, ignore_errors=True)
-        try:
-            os.remove(tmp_zip)
-        except OSError:
-            pass
+        _remove_tmp(tmp_zip)
+        _remove_tmp(tmp_server_zip)
     log_cb(f"[동기화] 완료: 파일 {result['copied']}개, "
            f"비활성화 {len(result['disabled'])}개, "
            f"애매 {len(result['ambiguous'])}개")
@@ -2240,7 +2303,7 @@ def sync_kubejs(cfg, log_cb, progress_cb=None):
     반환: 결과 dict {version, copied:int}
     """
     server_dir = cfg.get("server_dir", "").strip()
-    version, tmp_zip = _download_pack_zip(
+    version, tmp_zip, tmp_server_zip = _download_pack_zip(
         cfg, log_cb, progress_cb, "KubeJS 동기화")
     staging = os.path.join(
         server_dir,
@@ -2257,18 +2320,20 @@ def sync_kubejs(cfg, log_cb, progress_cb=None):
                 raise ValueError("pack.zip에 kubejs 폴더가 없습니다.")
             copied, _d, _a = _stage_entries(
                 z, entries, staging, log_cb, progress_cb, len(entries))
+        server_copied = _stage_server_scripts(
+            tmp_server_zip, staging, log_cb, progress_cb)
+        copied += server_copied
         _apply_staged(
             server_dir, staging, replace_dirs=["kubejs"], overlay_dirs=[],
             keep_backup=bool(cfg.get("sync_backup_old_mods", True)),
             log_cb=log_cb, label="KubeJS 동기화")
     finally:
         shutil.rmtree(staging, ignore_errors=True)
-        try:
-            os.remove(tmp_zip)
-        except OSError:
-            pass
+        _remove_tmp(tmp_zip)
+        _remove_tmp(tmp_server_zip)
     log_cb(f"[KubeJS 동기화] 완료: 파일 {copied}개")
-    return {"version": version, "copied": copied}
+    return {"version": version, "copied": copied,
+            "server_scripts": server_copied}
 
 
 # ----------------------------------------------------------------------
