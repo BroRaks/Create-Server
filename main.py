@@ -19,6 +19,7 @@ CreateServer.zip으로 묶어 릴리스한다. onefile은 실행할 때마다 �
 "Failed to load Python DLL" 오류가 날 수 있어 onedir로 전환했다.
 """
 
+import collections
 import fnmatch
 import json
 import os
@@ -942,8 +943,12 @@ class ConsoleLogFile:
             os.makedirs(log_dir, exist_ok=True)
             stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
             self.path = os.path.join(log_dir, f"console-{stamp}.log")
+            # 줄마다(버퍼링=1) flush하지 않고 블록 단위로 버퍼링한다.
+            # 폭주 시 줄마다 write 시스템 콜/flush가 나가던 것을 없앴다.
+            # 로그 파일은 flush()를 주기적으로(_poll_queue)와 복사/저장
+            # 직전에 호출해 늦춤이 없게 한다.
             self._fh = open(self.path, "a", encoding="utf-8",
-                            buffering=1)
+                            buffering=LOG_FILE_BUFFER_BYTES)
             self._prune(log_dir, keep)
         except OSError:
             self.path = None
@@ -1267,6 +1272,116 @@ def group_log_lines(batch):
         else:
             groups.append(([text], tag))
     return [("\n".join(lines) + "\n", tag) for lines, tag in groups]
+
+
+# ----------------------------------------------------------------------
+# 콘솔/로그 대량 출력 최적화
+# ----------------------------------------------------------------------
+# 콘솔 위젯에 남기는 줄 수(기존 값 유지). 넘으면 앞부분을 한 번에 지운다.
+CONSOLE_MAX_LINES = 5000
+CONSOLE_TRIM_TO_LINES = 4000
+# 리더 스레드 -> UI 스레드 콘솔 대기 링버퍼 상한. 서버가 이보다 빠르게
+# 내보내면 가장 오래된 대기 줄을 버린다(전체 로그는 ConsoleLogFile에 남음).
+CONSOLE_QUEUE_MAX_LINES = 6000
+# 콘솔 배치 플러시 주기(ms). 80ms ≈ 12.5fps.
+CONSOLE_FLUSH_INTERVAL_MS = 80
+CONSOLE_POLL_IDLE_MS = 100
+# 플러시 1회에 콘솔에 넣는 최대 줄 수.
+CONSOLE_FLUSH_MAX_LINES = 400
+# 유저 채팅/명령어/접속내역 탭 항목 상한(기존 값 유지)과 유지 개수.
+LOG_VIEW_ENTRY_CAP = 3000
+LOG_VIEW_KEEP_ENTRIES = 2500
+LOG_VIEW_TEXT_MAX_LINES = 5000
+# 리더 스레드 -> UI 스레드 대기 항목 상한(탭 3개 x 항목 상한)과
+# 플러시 1회 최대 항목 수.
+LOG_VIEW_PENDING_MAX = LOG_VIEW_ENTRY_CAP * 3
+LOG_VIEW_FLUSH_MAX = 300
+# ConsoleLogFile 블록 버퍼 크기(바이트). 줄마다 flush하던 것을 주기적으로
+# flush하도록 바꿔 파일 I/O 시스템 콜을 줄인다.
+LOG_FILE_BUFFER_BYTES = 64 * 1024
+
+
+class RingBuffer:
+    """최근 maxlen개만 남기는 스레드 안전 링버퍼(여러 생산자 -> UI 소비자).
+
+    queue.Queue 무제한 대기 대신 상한을 두어, 로그가 폭주해도 UI가
+    따라가지 못할 때 메모리가 무한히 늘지 않게 한다. 꽉 차면 새 항목을
+    막지 않고 가장 오래된 항목을 버린다(생산 스레드 = 서버 stdout 리더).
+    """
+
+    def __init__(self, maxlen):
+        self._maxlen = max(1, int(maxlen))
+        self._items = collections.deque()
+        self._lock = threading.Lock()
+        self.dropped = 0
+
+    def put(self, item):
+        with self._lock:
+            if len(self._items) >= self._maxlen:
+                self._items.popleft()
+                self.dropped += 1
+            self._items.append(item)
+
+    def drain(self, max_items=None):
+        """오래된 항목부터 최대 max_items개를 꺼내 목록으로 돌려준다."""
+        with self._lock:
+            count = len(self._items)
+            if max_items is not None:
+                count = min(count, max(0, int(max_items)))
+            return [self._items.popleft() for _ in range(count)]
+
+    def empty(self):
+        with self._lock:
+            return not self._items
+
+    def __len__(self):
+        with self._lock:
+            return len(self._items)
+
+
+# `\s:\s`는 " : " 외에 탭/캐리지리턴 등 다른 공백이 낄 수도 있어 정규식으로
+# 확인한다. 채팅 커스텀 형식(RE_CHAT_CUSTOM)을 매 줄 돌리지 않기 위한 사전 거름.
+_RE_SPACED_COLON = re.compile(r"\s:\s")
+
+
+def analyze_console_line(line):
+    """콘솔 색상 태그와 채팅/명령어 항목을 한 번에 판정한다.
+
+    classify_line() + (parse_chat_line() or parse_user_command())와 같은
+    결과를 돌려주되, 같은 줄을 정규식으로 두 번 훑지 않도록 한 번에
+    처리하고 값싼 부분 문자열로 먼저 거른다.
+    반환: (태그, 항목 dict 또는 None)
+    """
+    entry = None
+    if (("<" in line and ">" in line)
+            or (":" in line and _RE_SPACED_COLON.search(line))):
+        entry = parse_chat_line(line)
+    if entry is None and "issued server command:" in line:
+        entry = parse_user_command(line)
+    if "/ERROR]" in line or "/FATAL]" in line:
+        tag = "error"
+    elif "/WARN]" in line:
+        tag = "warn"
+    elif entry is not None:
+        tag = "chat" if entry.get("kind") == "chat" else "command"
+    elif "[Server thread/INFO]" in line or "/INFO]" in line:
+        tag = "info"
+    else:
+        tag = "plain"
+    return tag, entry
+
+
+def widget_at_bottom(widget):
+    """스크롤이 맨 아래에 있는지 확인한다.
+
+    사용자가 위로 스크롤해 과거 로그를 읽는 중이면 자동 스크롤을 하지
+    않기 위한 판정. 아직 배치되지 않은 위젯은 (0.0, 1.0)을 돌려준다.
+    """
+    try:
+        _first, last = widget.yview()[:2]
+        return last >= 0.999
+    except Exception:
+        return True
 
 
 def parse_join(line):
@@ -2905,7 +3020,11 @@ def run_gui():
             self.max_players = None
             self.tps = None
             self.tick_ms = None
-            self.log_queue = queue.Queue()
+            # 콘솔 줄과 채팅/명령어/접속내역 항목은 상한이 있는 링버퍼에 모았다가
+            # _poll_queue 타이머로 배치 플러시한다(폭주에도 메모리/UI 상한 유지).
+            self.log_queue = RingBuffer(CONSOLE_QUEUE_MAX_LINES)
+            self._pending_log_entries = RingBuffer(LOG_VIEW_PENDING_MAX)
+            self._console_dropped_seen = 0
             self.ui_queue = queue.Queue()   # 작업 스레드 -> UI 스레드 호출
             self._monitor_cache = {}
             self._stdin_queue = None
@@ -3329,38 +3448,87 @@ def run_gui():
                 pass
 
         def _add_log_entry(self, entry):
-            """UI 스레드에서만 호출: 채팅/명령어 탭에 한 줄 추가."""
+            """UI 스레드에서 바로 호출: 채팅/명령어/접속내역 탭에 항목 추가."""
             view = self._log_views.get(entry.get("kind"))
             if not view:
                 return
-            had_match = view["shown"] > 0
-            view["entries"].append(entry)
-            # 오래된 항목 정리 (검색 재구성 비용도 함께 제한)
-            if len(view["entries"]) > 3000:
-                del view["entries"][:len(view["entries"]) - 2500]
-                self._render_log_view(entry["kind"])
+            self._append_log_entries(view, [entry])
+
+        def _flush_log_entries(self):
+            """리더 스레드가 링버퍼에 모아 둔 항목을 배치로 반영한다."""
+            entries = self._pending_log_entries.drain(LOG_VIEW_FLUSH_MAX)
+            if not entries:
                 return
-            if self._log_view_matches(view, entry):
-                view["shown"] += 1
-                text = view["text"]
+            grouped = {}
+            for entry in entries:
+                grouped.setdefault(entry.get("kind"), []).append(entry)
+            for kind, items in grouped.items():
+                view = self._log_views.get(kind)
+                if view:
+                    self._append_log_entries(view, items)
+
+        def _append_log_entries(self, view, new_entries):
+            """뷰 하나에 새 항목 여러 개를 한 번에 반영한다(UI 스레드).
+
+            항목마다 위젯을 깨우고 다시 그리던 것을 배치당 한 번으로
+            합쳤다. 항목이 상한을 넘으면 오래된 항목을 버리고, 그 항목에
+            해당하는 맨 앞줄만 지운다(전체 재렌더링 없음).
+            """
+            entries = view["entries"]
+            entries.extend(new_entries)
+            dropped_entries = []
+            if len(entries) > LOG_VIEW_ENTRY_CAP:
+                cut = len(entries) - LOG_VIEW_KEEP_ENTRIES
+                dropped_entries = entries[:cut]
+                del entries[:cut]
+            needle = view["search_var"].get().strip().lower()
+            if needle:
+                dropped_shown = sum(
+                    1 for e in dropped_entries
+                    if needle in format_log_entry(e).lower())
+                added = [e for e in new_entries
+                         if needle in format_log_entry(e).lower()]
+            else:
+                dropped_shown = len(dropped_entries)
+                added = list(new_entries)
+            old_shown = view["shown"]
+            new_shown = max(0, old_shown - dropped_shown + len(added))
+            text = view["text"]
+            if added or dropped_shown:
+                follow = (view["autoscroll"].get()
+                          and widget_at_bottom(text))
                 text.configure(state="normal")
-                if not had_match:
-                    text.delete("1.0", "end")   # 빈 안내 문구 제거
-                self._insert_log_entry(view, entry)
-                lines = int(text.index("end-1c").split(".")[0])
-                if lines > 5000:
-                    text.delete("1.0", f"{lines - 4000}.0")
+                if old_shown == 0:
+                    if added:
+                        text.delete("1.0", "end")   # 빈 안내 문구 제거
+                elif dropped_shown:
+                    # 항목 1개 = 텍스트 1줄. 버린 오래된 항목만큼 앞줄 삭제
+                    text.delete("1.0", f"{dropped_shown + 1}.0")
+                for entry in added:
+                    self._insert_log_entry(view, entry)
+                if new_shown == 0:
+                    # 검색 결과가 비었으면 빈 안내 문구로 되돌린다
+                    text.delete("1.0", "end")
+                    text.insert("end", view["empty_text"] + "\n", "empty")
+                else:
+                    lines = int(text.index("end-1c").split(".")[0])
+                    if lines > LOG_VIEW_TEXT_MAX_LINES:
+                        text.delete(
+                            "1.0",
+                            f"{lines - CONSOLE_TRIM_TO_LINES}.0")
                 text.configure(state="disabled")
-                if view["autoscroll"].get():
+                if new_shown > 0 and follow:
                     text.see("end")
-            total = len(view["entries"])
-            shown = view["shown"]
+            view["shown"] = new_shown
+            total = len(entries)
             view["count_var"].set(
-                f"{total}개" if shown == total
-                else f"{shown} / {total}개")
+                f"{total}개" if new_shown == total
+                else f"{new_shown} / {total}개")
             try:
-                self.notebook.tab(view["tab"],
-                                  text=f"{view['title']} ({total})")
+                self.notebook.tab(
+                    view["tab"],
+                    text=f"{view['title']} ({total})" if total
+                    else view["title"])
             except Exception:
                 pass
 
@@ -3709,31 +3877,60 @@ def run_gui():
         def _append_console_batch(self, batch):
             if not batch:
                 return
+            # 사용자가 위로 스크롤해 과거 로그를 보는 중이면 자동 스크롤하지 않는다
+            follow = (self.autoscroll.get()
+                      and widget_at_bottom(self.console))
             self.console.configure(state="normal")
             for text, tag in group_log_lines(batch):
                 self.console.insert("end", text, tag)
             # 콘솔이 무한히 커지지 않게 앞부분 정리 (배치당 1회)
             lines = int(self.console.index("end-1c").split(".")[0])
-            if lines > 5000:
-                self.console.delete("1.0", f"{lines - 4000}.0")
+            if lines > CONSOLE_MAX_LINES:
+                self.console.delete(
+                    "1.0", f"{lines - CONSOLE_TRIM_TO_LINES}.0")
             self.console.configure(state="disabled")
-            if self.autoscroll.get():
+            if follow:
                 self.console.see("end")
 
+        def _drain_console_lines(self):
+            """콘솔 대기 링버퍼에서 한 번에 꺼낼 배치를 만든다. """
+            batch = self.log_queue.drain(CONSOLE_FLUSH_MAX_LINES)
+            dropped = self.log_queue.dropped - self._console_dropped_seen
+            self._console_dropped_seen = self.log_queue.dropped
+            if dropped > 0:
+                # 링버퍼가 꽉 차 오래된 대기 줄을 버렸으면 한 줄로 알린다.
+                # 전체 로그는 ConsoleLogFile에 그대로 남아 있다.
+                batch.insert(0, (
+                    f"… 콘솔 표시가 밀려 오래된 {dropped}줄 생략 "
+                    "(전체 로그는 로그 파일에 저장됨)", "system"))
+            return batch
+
         def _poll_queue(self):
-            # 작업 스레드가 요청한 UI 호출 처리 (개수 제한)
-            for fn in drain_queue_batch(self.ui_queue, max_items=50,
-                                        time_budget=0.02):
-                try:
-                    fn()
-                except Exception:
-                    pass
-            # 콘솔 로그는 배치로만 삽입해 로그 폭주에도 UI가 반응하게
-            batch = drain_queue_batch(self.log_queue, max_items=300,
-                                      time_budget=0.03)
-            self._append_console_batch(batch)
-            backlog = not self.log_queue.empty() or not self.ui_queue.empty()
-            self.root.after(10 if backlog else 100, self._poll_queue)
+            try:
+                # 작업 스레드가 요청한 UI 호출 처리 (개수 제한)
+                for fn in drain_queue_batch(self.ui_queue, max_items=50,
+                                            time_budget=0.02):
+                    try:
+                        fn()
+                    except Exception:
+                        pass
+                # 유저 채팅/명령어/접속내역 항목도 배치로 한 번에 반영
+                self._flush_log_entries()
+                # 콘솔 로그는 배치로만 삽입해 로그 폭주에도 UI가 반응하게
+                self._append_console_batch(self._drain_console_lines())
+                # ConsoleLogFile은 블록 버퍼링이라 주기적으로 flush한다
+                self.log_file.flush()
+            except Exception:
+                pass
+            backlog = (not self.log_queue.empty()
+                       or not self._pending_log_entries.empty()
+                       or not self.ui_queue.empty())
+            try:
+                self.root.after(
+                    CONSOLE_FLUSH_INTERVAL_MS if backlog
+                    else CONSOLE_POLL_IDLE_MS, self._poll_queue)
+            except Exception:
+                pass   # 창이 닫히는 중
 
         def _quick(self, cmd):
             if cmd.endswith(" "):
@@ -4067,10 +4264,15 @@ def run_gui():
                         subprocess, "CREATE_NO_WINDOW", 0)
                 # 바이너리로 받아 줄마다 UTF-8/CP949 폴백 디코딩한다.
                 # text+utf-8 고정 디코딩은 CP949로 오는 한글을 깨뜨린다.
+                # bufsize=-1(기본 버퍼링): bufsize=0(raw FileIO)이면
+                # `for raw in proc.stdout`이 바이트마다 read(1) 시스템 콜을
+                # 해 대량 로그에서 초당 2만 줄 수준으로 막히고 GIL을 오래
+                # 잡아 UI까지 끌었다. 버퍼링하면 청크 단위로 읽어 100배
+                # 이상 빠르다. stdin은 쓰기 후 flush()하므로 그대로 동작한다.
                 self.proc = subprocess.Popen(
                     cmd, cwd=cfg["server_dir"],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT, bufsize=0,
+                    stderr=subprocess.STDOUT, bufsize=-1,
                     env=utf8_java_env(extra_jvm_args=(
                         optimized_jvm_args(cfg, heap_gb_of(cfg)[1])
                         if "run.bat" in desc else None)),
@@ -4143,22 +4345,33 @@ def run_gui():
                     self.send_command(
                         f"say [공지] 서버 TPS가 {tps:.1f}로 회복했습니다.")
 
+        def _queue_log_entry(self, entry):
+            """리더 스레드 -> UI: 채팅/명령어/접속내역 항목을 링버퍼에 쌓는다.
+
+            항목마다 ui_queue에 클로저를 넣어 UI를 줄마다 깨우지 않고,
+            _poll_queue에서 한 배치로 반영하게 한다.
+            """
+            self._pending_log_entries.put(entry)
+
         def _handle_server_line(self, line):
             # 파일 로그에는 숨김 줄(TPS 조회 응답)까지 전부 남긴다
             self.log_file.write(line)
             # TPS 자동 조회 응답은 콘솔을 오염시키지 않게 숨김
             # (neoforge tps는 차원별 줄 + 전체 줄이 함께 온다)
-            if is_tps_line(line):
-                tps_info = parse_tps(line)
-                if tps_info:
-                    if tps_info[0] is not None:
-                        self.tps = tps_info[0]
-                        self._check_tps_alert(tps_info[0])
-                    if tps_info[1] is not None:
-                        self.tick_ms = tps_info[1]
-                if time.time() < self.suppress_tps_until:
-                    return
-            presence = parse_presence_line(line)
+            if "TPS" in line or "Mean tick time" in line:
+                if is_tps_line(line):
+                    tps_info = parse_tps(line)
+                    if tps_info:
+                        if tps_info[0] is not None:
+                            self.tps = tps_info[0]
+                            self._check_tps_alert(tps_info[0])
+                        if tps_info[1] is not None:
+                            self.tick_ms = tps_info[1]
+                    if time.time() < self.suppress_tps_until:
+                        return
+            presence = None
+            if "joined the game" in line or "left the game" in line:
+                presence = parse_presence_line(line)
             join = presence["name"] if presence and \
                 presence["event"] == "join" else None
             leave = presence["name"] if presence and \
@@ -4175,9 +4388,8 @@ def run_gui():
             if presence:
                 # 접속내역 탭 + 파일에 남긴다 (리더 스레드라 UI는 큐로)
                 append_presence_history(presence)
-                self._ui_call(
-                    lambda e=presence: self._add_log_entry(e))
-            lst = parse_list(line)
+                self._queue_log_entry(presence)
+            lst = parse_list(line) if "players online" in line else None
             if lst:
                 _cur, mx, names = lst
                 self.max_players = mx
@@ -4187,16 +4399,17 @@ def run_gui():
                 # 리더 스레드라 UI 갱신은 ui_queue로 넘겨 즉시 반영
                 # (1초 틱의 _refresh_monitor도 같은 갱신을 한다)
                 self._ui_call(self._refresh_chat_player_list)
-            if RE_DONE.search(line) and self.state == "starting":
+            if (self.state == "starting" and "Done (" in line
+                    and RE_DONE.search(line)):
                 self._ui_call(lambda: self._set_state("running"))
                 self.log("[서버] 시작 완료!", "system")
-            self.log(line, classify_line(line), to_file=False)
+            # 콘솔 색상 태그와 채팅/명령어 항목을 한 번에 판정한다
+            tag, entry = analyze_console_line(line)
+            self.log(line, tag, to_file=False)
             # 유저 채팅/명령어 탭에도 같은 줄을 따로 모은다.
-            # 이 메서드는 리더 스레드라 UI 갱신은 ui_queue로 넘긴다.
-            entry = parse_chat_line(line) or parse_user_command(line)
+            # 이 메서드는 리더 스레드라 UI 갱신은 큐로 넘긴다.
             if entry:
-                self._ui_call(
-                    lambda e=entry: self._add_log_entry(e))
+                self._queue_log_entry(entry)
 
         def _on_process_exit(self, code):
             was_stopping = (self.state == "stopping"
