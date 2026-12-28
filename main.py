@@ -1330,6 +1330,11 @@ class RingBuffer:
                 count = min(count, max(0, int(max_items)))
             return [self._items.popleft() for _ in range(count)]
 
+    def clear(self):
+        """대기 중인 항목을 모두 버린다."""
+        with self._lock:
+            self._items.clear()
+
     def empty(self):
         with self._lock:
             return not self._items
@@ -3234,6 +3239,8 @@ def run_gui():
                        command=self.on_save_log).pack(side="right", padx=3)
             ttk.Button(quick, text="로그 복사",
                        command=self.on_copy_log).pack(side="right", padx=3)
+            ttk.Button(quick, text="지우기",
+                       command=self.on_clear_console).pack(side="right", padx=3)
 
         def _build_log_view_tab(self, nb, kind, title, empty_text):
             """콘솔에서 한 종류(유저 채팅/유저 명령어)만 모아 보는 탭."""
@@ -3998,6 +4005,19 @@ def run_gui():
                 os.startfile(log_dir)  # Windows
             except Exception:
                 self.log(f"[로그] 로그 폴더: {log_dir}", "system")
+
+        def on_clear_console(self):
+            """콘솔 화면과 대기 중인 표시용 로그만 비운다.
+
+            아직 화면에 못 그린 대기 줄(RingBuffer)도 함께 비워, 직후
+            플러시에서 이전 줄이 다시 나타나지 않게 한다. 실제 저장
+            파일(logs/console-*.log)과 서버 상태·다른 탭은 건드리지 않는다.
+            """
+            self.log_queue.clear()
+            self._console_dropped_seen = self.log_queue.dropped
+            self.console.configure(state="normal")
+            self.console.delete("1.0", "end")
+            self.console.configure(state="disabled")
 
         def _hist_move(self, delta):
             if not self.cmd_history:
