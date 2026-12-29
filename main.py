@@ -1000,8 +1000,13 @@ class ConsoleLogFile:
         if not self._fh:
             return
         stamp = datetime.now().strftime("%H:%M:%S")
-        out = "".join(f"[{stamp}] {line}\n"
-                      for line in (str(text).splitlines() or [""]))
+        s = str(text)
+        # 보통 한 줄(초장문 포함)은 splitlines 목록/복사 없이 바로 붙인다.
+        if "\n" not in s and "\r" not in s:
+            out = f"[{stamp}] {s}\n"
+        else:
+            out = "".join(f"[{stamp}] {line}\n"
+                          for line in (s.splitlines() or [""]))
         with self._cond:
             if self._closed or self._fh is None or self._writer is None:
                 return
@@ -1434,7 +1439,7 @@ def classify_line(line):
     return "plain"
 
 
-def drain_queue_batch(q, max_items=300, time_budget=0.03):
+def drain_queue_batch(q, max_items=300, time_budget=0.008):
     """큐에서 최대 max_items개 / time_budget초까지만 꺼낸다.
 
     UI 스레드 폴링에서 무제한으로 비우면 로그 폭주 시 한 번의
@@ -1463,28 +1468,108 @@ def group_log_lines(batch):
     return [("\n".join(lines) + "\n", tag) for lines, tag in groups]
 
 
+def truncate_display_line(text, max_chars=None):
+    """화면 표시용으로 한 줄을 앞부분만 남긴다(원본 로그 파일은 그대로).
+
+    Windows Tk Text는 wrap="word"로 수만 자짜리 한 줄을 넣으면 그 줄의
+    줄바꿈 레이아웃을 계산하느라 UI 스레드를 수백 ms~수 초 멈춘다.
+    표시용 문자열만 자르고 저장 파일에는 원문 전체가 남는다.
+    """
+    if max_chars is None:
+        max_chars = CONSOLE_DISPLAY_LINE_MAX_CHARS
+    text = "" if text is None else str(text)
+    if not max_chars or len(text) <= max_chars:
+        return text
+    # 생략 안내까지 포함해 전체 길이가 max_chars를 넘지 않게 앞부분을 자른다.
+    template = " … (+{}자 생략)"
+    omitted = len(text)
+    for _ in range(2):
+        keep = max(0, max_chars - len(template.format(omitted)))
+        omitted = len(text) - keep
+    keep = max(0, max_chars - len(template.format(omitted)))
+    return text[:keep] + template.format(omitted)
+
+
+def build_console_chunks(batch,
+                         max_chars=None,
+                         max_lines=None,
+                         max_chunk_chars=None):
+    """콘솔 배치를 (삽입 문자열, 태그, 원본 항목 수) 청크 목록으로 만든다.
+
+    같은 태그가 이어지는 줄은 묶되, 한 번의 Tk insert가 너무 커지지 않게
+    줄 수/글자 수로 잘라 UI 스레드가 한 호출에 얼지 않게 한다. 화면
+    표시 문자열만 자르고 batch의 원본 항목은 건드리지 않는다.
+    """
+    if max_chars is None:
+        max_chars = CONSOLE_DISPLAY_LINE_MAX_CHARS
+    if max_lines is None:
+        max_lines = CONSOLE_INSERT_CHUNK_LINES
+    if max_chunk_chars is None:
+        max_chunk_chars = CONSOLE_INSERT_CHUNK_CHARS
+    chunks = []
+    cur = []
+    cur_tag = None
+    cur_chars = 0
+    for text, tag in batch:
+        disp = truncate_display_line(text, max_chars)
+        size = len(disp) + 1
+        if cur and (tag != cur_tag or len(cur) >= max_lines
+                    or cur_chars + size > max_chunk_chars):
+            chunks.append(("\n".join(cur) + "\n", cur_tag, len(cur)))
+            cur = []
+            cur_chars = 0
+        if not cur:
+            cur_tag = tag
+        cur.append(disp)
+        cur_chars += size
+    if cur:
+        chunks.append(("\n".join(cur) + "\n", cur_tag, len(cur)))
+    return chunks
+
+
 # ----------------------------------------------------------------------
 # 콘솔/로그 대량 출력 최적화
 # ----------------------------------------------------------------------
-# 콘솔 위젯에 남기는 줄 수(기존 값 유지). 넘으면 앞부분을 한 번에 지운다.
+# 콘솔 위젯에 남기는 줄 수(기존 값 유지). 넘으면 앞부분을 조금씩 지운다.
 CONSOLE_MAX_LINES = 5000
 CONSOLE_TRIM_TO_LINES = 4000
+# 한 번에 지우는 최대 줄 수. Tk Text delete("1.0", "N.0")가 한 번에
+# 너무 많은 줄을 지우면 그 자체로 UI를 막으므로 여러 틱에 나눠 지운다.
+CONSOLE_TRIM_CHUNK_LINES = 250
 # 리더 스레드 -> UI 스레드 콘솔 대기 링버퍼 상한. 서버가 이보다 빠르게
 # 내보내면 가장 오래된 대기 줄을 버린다(전체 로그는 ConsoleLogFile에 남음).
 CONSOLE_QUEUE_MAX_LINES = 6000
-# 콘솔 배치 플러시 주기(ms). 80ms ≈ 12.5fps.
+# 콘솔 배치 플러시 주기(ms). Windows 메시지 루프가 클릭/페인트를 먼저
+# 처리할 틈을 주기 위해 33~50ms 이상으로 유지한다(80ms ≈ 12.5fps).
 CONSOLE_FLUSH_INTERVAL_MS = 80
+CONSOLE_MIN_FLUSH_INTERVAL_MS = 33
 CONSOLE_POLL_IDLE_MS = 100
+# _poll_queue 1회 실행의 총 시간 예산(초). 이 예산 안에서 UI 콜백/로그 탭/
+# 콘솔을 나눠 처리하고, 못 다 한 항목은 링버퍼에 되돌려 다음 틱에 이어
+# 처리한다. 한 번의 콜백이 길어져 Windows 메시지 루프를 굶기지 않게 한다.
+POLL_TOTAL_BUDGET_SEC = 0.010
+UI_QUEUE_BUDGET_SEC = 0.004
+LOG_VIEW_BUDGET_SEC = 0.003
+CONSOLE_BUDGET_SEC = 0.008
 # 플러시 1회에 콘솔에 넣는 최대 줄 수.
 CONSOLE_FLUSH_MAX_LINES = 400
+# 콘솔 화면 표시용 한 줄 최대 글자 수. 원본은 ConsoleLogFile에 전체가
+# 남고 Tk Text에는 앞부분만 넣는다(긴 스택 트레이스/JSON 줄 얼음 방지).
+CONSOLE_DISPLAY_LINE_MAX_CHARS = 500
+# 한 번의 Tk insert에 넣는 최대 줄/글자 수. 큰 배치를 잘게 나눠 예산
+# 안에서 조금씩 넣는다.
+CONSOLE_INSERT_CHUNK_LINES = 40
+CONSOLE_INSERT_CHUNK_CHARS = 8000
 # 유저 채팅/명령어/접속내역 탭 항목 상한(기존 값 유지)과 유지 개수.
 LOG_VIEW_ENTRY_CAP = 3000
 LOG_VIEW_KEEP_ENTRIES = 2500
 LOG_VIEW_TEXT_MAX_LINES = 5000
+# 채팅/명령어/접속내역 탭 표시용 한 항목 최대 글자 수(원본 항목은 그대로).
+LOG_VIEW_DISPLAY_MAX_CHARS = 450
 # 리더 스레드 -> UI 스레드 대기 항목 상한(탭 3개 x 항목 상한)과
 # 플러시 1회 최대 항목 수.
 LOG_VIEW_PENDING_MAX = LOG_VIEW_ENTRY_CAP * 3
-LOG_VIEW_FLUSH_MAX = 300
+LOG_VIEW_FLUSH_MAX = 80
 # ConsoleLogFile 블록 버퍼 크기(바이트). 줄마다 flush하던 것을 전용
 # 백그라운드 스레드가 주기적으로 flush하도록 바꿔 파일 I/O 시스템 콜을
 # 줄이고 UI 스레드를 막지 않는다.
@@ -1521,6 +1606,29 @@ class RingBuffer:
             if max_items is not None:
                 count = min(count, max(0, int(max_items)))
             return [self._items.popleft() for _ in range(count)]
+
+    def popleft(self):
+        """가장 오래된 항목 하나를 꺼낸다. 없으면 (False, None)."""
+        with self._lock:
+            if not self._items:
+                return False, None
+            return True, self._items.popleft()
+
+    def push_front(self, items):
+        """처리하지 못한 항목을 원래 순서대로 맨 앞에 되돌린다.
+
+        되돌리는 도중 상한을 넘으면 링버퍼 규칙과 같은 오래된 항목부터
+        버린다(계속 밀려도 최신 로그가 남고, dropped가 증가해 생략 안내가
+        표시된다).
+        """
+        items = list(items)
+        if not items:
+            return
+        with self._lock:
+            self._items.extendleft(reversed(items))
+            while len(self._items) > self._maxlen:
+                self._items.popleft()
+                self.dropped += 1
 
     def clear(self):
         """대기 중인 항목을 모두 버린다."""
@@ -3222,6 +3330,13 @@ def run_gui():
             self.log_queue = RingBuffer(CONSOLE_QUEUE_MAX_LINES)
             self._pending_log_entries = RingBuffer(LOG_VIEW_PENDING_MAX)
             self._console_dropped_seen = 0
+            # 콘솔 Text의 논리 줄 수와 아직 지워야 할 앞줄 수. 매 틱
+            # index("end-1c")로 Tk 레이아웃을 강제하지 않으려고 추적한다.
+            self._console_line_count = 0
+            self._console_trim_pending = 0
+            # 접속 중 유저 Listbox에 마지막으로 그린 내용(불필요한 get 방지).
+            self._chat_player_shown = None
+            self._monitor_player_shown = None
             self.ui_queue = queue.Queue()   # 작업 스레드 -> UI 스레드 호출
             self._monitor_cache = {}
             self.stdin_writer = None
@@ -3252,6 +3367,7 @@ def run_gui():
             self.last_tps_poll = 0
             self.last_sched_warn_date = None
             self.busy = False           # 백업/동기화/업데이트 작업 중
+            self._start_worker_running = False  # 서버 시작 준비 스레드 중복 방지
             self.crash_restart_history = []   # 크래시 자동 재시작 시각들
             self.log_file = ConsoleLogFile()
             self._build_ui()
@@ -3582,18 +3698,22 @@ def run_gui():
                 return
             names = sorted(self.players)
             shown = names if names else ["접속 중인 유저 없음"]
-            if list(lst.get(0, "end")) != shown:
+            # 플레이어 목록이 그대로면 Listbox.get()조차 부르지 않는다.
+            if (self._chat_player_shown != shown
+                    or list(lst.get(0, "end")) != shown):
                 lst.delete(0, "end")
                 for name in shown:
                     lst.insert("end", name)
                 if not names:
                     lst.itemconfig(0, foreground=DIM)
+                self._chat_player_shown = list(shown)
             if self.chat_player_count_var is not None:
                 if self.max_players:
-                    self.chat_player_count_var.set(
-                        f"{len(names)} / {self.max_players}명")
+                    count_text = f"{len(names)} / {self.max_players}명"
                 else:
-                    self.chat_player_count_var.set(f"{len(names)}명")
+                    count_text = f"{len(names)}명"
+                if self.chat_player_count_var.get() != count_text:
+                    self.chat_player_count_var.set(count_text)
 
         def _log_view_matches(self, view, entry):
             needle = view["search_var"].get().strip().lower()
@@ -3619,15 +3739,17 @@ def run_gui():
                 return
             if entry.get("time"):
                 text.insert("end", f"[{entry['time']}] ", "time")
+            body = truncate_display_line(entry.get("text", ""),
+                                         LOG_VIEW_DISPLAY_MAX_CHARS)
             if entry.get("kind") == "command":
                 text.insert("end", f"{entry['name']}: ", "name")
-                text.insert("end", entry["text"] + "\n", "cmd")
+                text.insert("end", body + "\n", "cmd")
             elif entry.get("admin"):
                 text.insert("end", f"[{entry['name']}] ", "admin_name")
-                text.insert("end", entry["text"] + "\n", "body")
+                text.insert("end", body + "\n", "body")
             else:
                 text.insert("end", f"<{entry['name']}> ", "name")
-                text.insert("end", entry["text"] + "\n", "body")
+                text.insert("end", body + "\n", "body")
 
         def _render_log_view(self, kind):
             view = self._log_views.get(kind)
@@ -3667,9 +3789,22 @@ def run_gui():
                 return
             self._append_log_entries(view, [entry])
 
-        def _flush_log_entries(self):
-            """리더 스레드가 링버퍼에 모아 둔 항목을 배치로 반영한다."""
-            entries = self._pending_log_entries.drain(LOG_VIEW_FLUSH_MAX)
+        def _flush_log_entries(self, deadline=None):
+            """리더 스레드가 링버퍼에 모아 둔 항목을 배치로 반영한다.
+
+            항목을 꺼내는 도중에도 시간 예산을 확인해, 예산이 끝나면
+            나머지는 링버퍼에 그대로 두고 다음 틱에 이어서 처리한다.
+            """
+            if deadline is None:
+                deadline = time.monotonic() + LOG_VIEW_BUDGET_SEC
+            entries = []
+            while len(entries) < LOG_VIEW_FLUSH_MAX:
+                if entries and time.monotonic() >= deadline:
+                    break
+                ok, entry = self._pending_log_entries.popleft()
+                if not ok:
+                    break
+                entries.append(entry)
             if not entries:
                 return
             grouped = {}
@@ -4066,12 +4201,31 @@ def run_gui():
             self._refresh_neoforge_label()
 
         def _refresh_neoforge_label(self):
+            """설치된 NeoForge 버전을 작업 스레드에서 읽어 라벨에 반영한다.
+
+            서버 폴더가 느린 드라이브/네트워크일 수 있어 UI 스레드에서
+            디렉터리를 훑지 않는다.
+            """
             if not hasattr(self, "neoforge_var"):
                 return
             server_dir = (self.cfg.get("server_dir") or "").strip()
-            version = detect_installed_neoforge(server_dir)
-            self.neoforge_var.set(
-                version or "감지 안 됨 (서버 폴더 확인)")
+
+            def _scan():
+                try:
+                    version = detect_installed_neoforge(server_dir)
+                except Exception:
+                    version = None
+
+                def _apply(v=version):
+                    try:
+                        self.neoforge_var.set(
+                            v or "감지 안 됨 (서버 폴더 확인)")
+                    except Exception:
+                        pass
+
+                self._ui_call(_apply)
+
+            threading.Thread(target=_scan, daemon=True).start()
 
         # ---------- 로그/콘솔 ----------
         def log(self, text, tag="plain", to_file=True):
@@ -4087,22 +4241,87 @@ def run_gui():
             """
             self.ui_queue.put(fn)
 
-        def _append_console_batch(self, batch):
+        def _trim_console_chunk(self):
+            """콘솔 앞줄을 한 조각만 지운다(delete 호출을 작게 유지)."""
+            if self._console_trim_pending <= 0:
+                return
+            n = min(self._console_trim_pending,
+                    CONSOLE_TRIM_CHUNK_LINES,
+                    max(0, self._console_line_count))
+            if n <= 0:
+                self._console_trim_pending = 0
+                return
+            self.console.configure(state="normal")
+            try:
+                self.console.delete("1.0", f"{n + 1}.0")
+            finally:
+                self.console.configure(state="disabled")
+            self._console_line_count = max(0,
+                                           self._console_line_count - n)
+            self._console_trim_pending = max(0,
+                                             self._console_trim_pending - n)
+
+        def _note_console_inserted(self, added_lines):
+            added_lines = max(0, added_lines)
+            self._console_line_count += added_lines
+            if self._console_trim_pending > 0:
+                self._console_trim_pending += added_lines
+            elif self._console_line_count > CONSOLE_MAX_LINES:
+                self._console_trim_pending = (
+                    self._console_line_count - CONSOLE_TRIM_TO_LINES)
+
+        def _append_console_batch(self, batch, deadline=None):
+            """콘솔 배치를 예산 안에서 잘게 나눠 삽입한다.
+
+            화면에는 줄마다 앞부분만 자르고(원본 로그 파일은 그대로),
+            한 번의 insert도 줄/글자 수로 제한한다. 시간 예산이 끝나면
+            못 넣은 줄은 순서를 지켜 링버퍼 앞에 되돌려 다음 틱에 넣는다.
+            """
+            if deadline is None:
+                deadline = time.monotonic() + CONSOLE_BUDGET_SEC
+            # 밀려 있는 앞줄 정리부터 조금씩 한다. 정리가 끝날 때까지는 새
+            # 줄을 넣지 않아 콘솔 줄 수가 CONSOLE_MAX_LINES를 넘지 않는다.
+            while (self._console_trim_pending > 0
+                   and time.monotonic() < deadline):
+                self._trim_console_chunk()
+            if self._console_trim_pending > 0:
+                if batch:
+                    self.log_queue.push_front(batch)
+                return
             if not batch:
                 return
+            chunks = build_console_chunks(batch)
             # 사용자가 위로 스크롤해 과거 로그를 보는 중이면 자동 스크롤하지 않는다
             follow = (self.autoscroll.get()
                       and widget_at_bottom(self.console))
-            self.console.configure(state="normal")
-            for text, tag in group_log_lines(batch):
-                self.console.insert("end", text, tag)
-            # 콘솔이 무한히 커지지 않게 앞부분 정리 (배치당 1회)
-            lines = int(self.console.index("end-1c").split(".")[0])
-            if lines > CONSOLE_MAX_LINES:
-                self.console.delete(
-                    "1.0", f"{lines - CONSOLE_TRIM_TO_LINES}.0")
-            self.console.configure(state="disabled")
-            if follow:
+            processed = 0
+            inserted = False
+            state_open = False
+            try:
+                for chunk_text, tag, source_count in chunks:
+                    if processed > 0 and time.monotonic() >= deadline:
+                        break
+                    new_lines = chunk_text.count("\n")
+                    if (self._console_line_count + new_lines
+                            > CONSOLE_MAX_LINES):
+                        # 다음 틱에 앞줄부터 정리한 뒤 이 청크를 넣는다.
+                        self._console_trim_pending = (
+                            self._console_line_count + new_lines
+                            - CONSOLE_TRIM_TO_LINES)
+                        break
+                    if not state_open:
+                        self.console.configure(state="normal")
+                        state_open = True
+                    self.console.insert("end", chunk_text, tag)
+                    processed += source_count
+                    inserted = True
+                    self._note_console_inserted(new_lines)
+            finally:
+                if state_open:
+                    self.console.configure(state="disabled")
+            if processed < len(batch):
+                self.log_queue.push_front(batch[processed:])
+            if inserted and follow:
                 self.console.see("end")
 
         def _drain_console_lines(self):
@@ -4119,29 +4338,45 @@ def run_gui():
             return batch
 
         def _poll_queue(self):
+            deadline = time.monotonic() + POLL_TOTAL_BUDGET_SEC
             try:
-                # 작업 스레드가 요청한 UI 호출 처리 (개수 제한)
-                for fn in drain_queue_batch(self.ui_queue, max_items=50,
-                                            time_budget=0.02):
+                # 1) 작업 스레드가 요청한 UI 호출 (전체 예산 안에서 소량만)
+                ui_deadline = min(deadline,
+                                  time.monotonic() + UI_QUEUE_BUDGET_SEC)
+                for fn in drain_queue_batch(
+                        self.ui_queue, max_items=50,
+                        time_budget=max(
+                            0.0, ui_deadline - time.monotonic())):
                     try:
                         fn()
                     except Exception:
                         pass
-                # 유저 채팅/명령어/접속내역 항목도 배치로 한 번에 반영
-                self._flush_log_entries()
-                # 콘솔 로그는 배치로만 삽입해 로그 폭주에도 UI가 반응하게
-                self._append_console_batch(self._drain_console_lines())
+                    if time.monotonic() >= deadline:
+                        break
+                # 2) 유저 채팅/명령어/접속내역 항목을 예산 안에서 반영
+                if time.monotonic() < deadline:
+                    self._flush_log_entries(
+                        min(deadline,
+                            time.monotonic() + LOG_VIEW_BUDGET_SEC))
+                # 3) 콘솔은 남은 예산으로 배치 삽입(부족하면 다음 틱에 이어서)
+                if time.monotonic() < deadline:
+                    self._append_console_batch(self._drain_console_lines(),
+                                               deadline)
                 # ConsoleLogFile flush는 전용 백그라운드 스레드가 맡는다.
                 # UI 스레드에서는 디스크 flush를 기다리지 않는다.
             except Exception:
                 pass
             backlog = (not self.log_queue.empty()
                        or not self._pending_log_entries.empty()
-                       or not self.ui_queue.empty())
+                       or not self.ui_queue.empty()
+                       or self._console_trim_pending > 0)
+            # 다음 예약 간격은 최소 33ms 이상으로 두어 Windows 메시지 루프가
+            # 클릭/드래그/페인트 이벤트를 먼저 처리할 틈을 남긴다.
+            interval = (CONSOLE_FLUSH_INTERVAL_MS if backlog
+                        else CONSOLE_POLL_IDLE_MS)
+            interval = max(interval, CONSOLE_MIN_FLUSH_INTERVAL_MS)
             try:
-                self.root.after(
-                    CONSOLE_FLUSH_INTERVAL_MS if backlog
-                    else CONSOLE_POLL_IDLE_MS, self._poll_queue)
+                self.root.after(interval, self._poll_queue)
             except Exception:
                 pass   # 창이 닫히는 중
 
@@ -4185,8 +4420,10 @@ def run_gui():
 
         def on_save_log(self):
             from tkinter import filedialog
-            text = self._full_log_text()
-            if not text.strip():
+            path = getattr(self.log_file, "path", None)
+            has_file = bool(path and os.path.isfile(path))
+            fallback = "" if has_file else self.console.get("1.0","end-1c")
+            if not has_file and not fallback.strip():
                 self.log("[로그] 저장할 로그가 아직 없습니다.", "warn")
                 return
             stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -4199,13 +4436,26 @@ def run_gui():
                            ("모든 파일", "*.*")])
             if not dest:
                 return
-            try:
-                with open(dest, "w", encoding="utf-8") as fh:
-                    fh.write(text)
-            except OSError as exc:
-                self.log(f"[로그] 저장 실패: {exc}", "error")
-                return
-            self.log(f"[로그] {dest} 에 저장했습니다.", "system")
+
+            def _worker():
+                # 파일 flush/읽기/쓰기는 로그가 커도 UI를 막지 않게
+                # 작업 스레드에서 한다.
+                try:
+                    if has_file:
+                        self.log_file.flush()
+                        with open(path, encoding="utf-8",
+                                  errors="replace") as fh:
+                            text = fh.read()
+                    else:
+                        text = fallback
+                    with open(dest, "w", encoding="utf-8") as fh:
+                        fh.write(text)
+                except OSError as exc:
+                    self.log(f"[로그] 저장 실패: {exc}", "error")
+                    return
+                self.log(f"[로그] {dest} 에 저장했습니다.", "system")
+
+            threading.Thread(target=_worker, daemon=True).start()
 
         def on_open_log_dir(self):
             path = getattr(self.log_file, "path", None)
@@ -4229,6 +4479,8 @@ def run_gui():
             self.console.configure(state="normal")
             self.console.delete("1.0", "end")
             self.console.configure(state="disabled")
+            self._console_line_count = 0
+            self._console_trim_pending = 0
 
         def _hist_move(self, delta):
             if not self.cmd_history:
@@ -4428,55 +4680,94 @@ def run_gui():
                 self._guard_orphans(
                     "서버 시작", lambda: self.on_start(auto=True))
                 return
+            if self._start_worker_running:
+                return
             self.pending_restart_at = None
             self._intentional_stop = False
             cfg = self.collect_settings()
-            save_config(cfg)
-            # server.properties 최적화 값 직접 수정. 바뀐 항목을
-            # 전부 로그로 알린다. 실패해도 서버 시작은 막지 않는다.
+            self._start_worker_running = True
+            # 설정 저장·server.properties/FTB 파일 수정·프로세스 생성은
+            # 디스크/네트워크가 느려도 UI가 멈추지 않게 작업 스레드에서 한다.
+            threading.Thread(target=self._start_worker, args=(cfg,),
+                             daemon=True).start()
+
+        def _start_failed(self, msg):
+            self._start_worker_running = False
+            self.proc = None
+            from tkinter import messagebox
+            messagebox.showerror("서버 시작 실패", msg)
+
+        def _finish_start(self, proc, cfg):
+            """작업 스레드가 띄운 프로세스를 UI 상태에 연결한다(UI 스레드)."""
+            self._start_worker_running = False
+            self.proc = proc
+            self.started_at = time.time()
+            self.players.clear()
+            self._join_times.clear()
+            self._refresh_chat_player_list()
+            self.tps = None
+            self.tps_alert.reset()
+            self._set_state("starting")
+            # 이전 프로세스의 라이터가 남아 있으면 정리하고, 새 프로세스
+            # 전용 단일 라이터 스레드를 만든다. 명령은 FIFO 순서 그대로
+            # write/flush 된다.
+            old_writer = self.stdin_writer
+            if old_writer is not None:
+                old_writer.close()
+            self.stdin_writer = StdinCommandWriter(
+                proc,
+                on_error=lambda e: self.log(f"[명령 실패] {e}", "error"))
+            threading.Thread(target=self._reader, daemon=True).start()
+
+        def _start_worker(self, cfg):
+            """서버 시작 준비(파일 I/O + 프로세스 생성) - 작업 스레드."""
+            proc = None
             try:
-                applied = apply_server_properties_optimization(cfg)
-                if applied:
-                    if applied["changes"]:
-                        detail = ", ".join(
-                            f"{key} {old if old is not None else '없음'}"
-                            f" -> {new}"
-                            for key, old, new in applied["changes"])
-                    else:
-                        detail = "변경 없음"
-                    self.log(
-                        "[최적화] server.properties " + detail
-                        + (" (파일 새로 만듦)" if applied["created"]
-                           else ""), "system")
-            except Exception as e:
-                self.log(f"[최적화] server.properties 수정 실패: {e}",
-                         "warn")
-            # FTB 청크 월드 설정(serverconfig)이 팩 설정을 덮으므로
-            # 시작 직전 팩 값(클레임 18/포스로드 6)으로 맞춘다.
-            try:
-                ftb = apply_ftb_world_config_sync(cfg)
-                if ftb:
-                    if ftb["changes"]:
-                        detail = ", ".join(
-                            f"{key} {old if old is not None else '없음'}"
-                            f" -> {new}"
-                            for key, old, new in ftb["changes"])
-                    else:
-                        detail = "변경 없음"
-                    self.log("[최적화] FTB 청크 월드 설정 " + detail
-                             + (" (파일 새로 만듦)" if ftb["created"]
-                                else ""), "system")
-            except Exception as e:
-                self.log(f"[최적화] FTB 청크 월드 설정 수정 실패: {e}",
-                         "warn")
-            try:
-                cmd, desc = build_launch_command(cfg)
-            except ValueError as e:
-                from tkinter import messagebox
-                messagebox.showerror("서버 시작 실패", str(e))
-                return
-            self.log(f"[서버] 시작합니다 ({desc}): {cmd}", "system")
-            try:
+                save_config(cfg)
+                # server.properties 최적화 값 직접 수정. 바뀐 항목을
+                # 전부 로그로 알린다. 실패해도 서버 시작은 막지 않는다.
+                try:
+                    applied = apply_server_properties_optimization(cfg)
+                    if applied:
+                        if applied["changes"]:
+                            detail = ", ".join(
+                                f"{key} {old if old is not None else '없음'}"
+                                f" -> {new}"
+                                for key, old, new in applied["changes"])
+                        else:
+                            detail = "변경 없음"
+                        self.log(
+                            "[최적화] server.properties " + detail
+                            + (" (파일 새로 만듦)" if applied["created"]
+                               else ""), "system")
+                except Exception as e:
+                    self.log(f"[최적화] server.properties 수정 실패: {e}",
+                             "warn")
+                # FTB 청크 월드 설정(serverconfig)이 팩 설정을 덮으므로
+                # 시작 직전 팩 값(클레임 18/포스로드 6)으로 맞춘다.
+                try:
+                    ftb = apply_ftb_world_config_sync(cfg)
+                    if ftb:
+                        if ftb["changes"]:
+                            detail = ", ".join(
+                                f"{key} {old if old is not None else '없음'}"
+                                f" -> {new}"
+                                for key, old, new in ftb["changes"])
+                        else:
+                            detail = "변경 없음"
+                        self.log("[최적화] FTB 청크 월드 설정 " + detail
+                                 + (" (파일 새로 만듦)" if ftb["created"]
+                                    else ""), "system")
+                except Exception as e:
+                    self.log(f"[최적화] FTB 청크 월드 설정 수정 실패: {e}",
+                             "warn")
+                try:
+                    cmd, desc = build_launch_command(cfg)
+                except ValueError as e:
+                    msg = str(e)
+                    self._ui_call(lambda m=msg: self._start_failed(m))
+                    return
+                self.log(f"[서버] 시작합니다 ({desc}): {cmd}", "system")
                 # --windowed exe(콘솔 없음)에서 java/cmd를 띄우면 새
                 # 검은 콘솔 창이 할당되므로 CREATE_NO_WINDOW로 막는다.
                 # bat 방식도 cmd에 적용하면 자식 java까지 창이 안 뜬다.
@@ -4492,37 +4783,25 @@ def run_gui():
                 # 해 대량 로그에서 초당 2만 줄 수준으로 막히고 GIL을 오래
                 # 잡아 UI까지 끌었다. 버퍼링하면 청크 단위로 읽어 100배
                 # 이상 빠르다. stdin은 쓰기 후 flush()하므로 그대로 동작한다.
-                self.proc = subprocess.Popen(
-                    cmd, cwd=cfg["server_dir"],
-                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT, bufsize=-1,
-                    env=utf8_java_env(extra_jvm_args=(
-                        optimized_jvm_args(cfg, heap_gb_of(cfg)[1])
-                        if "run.bat" in desc else None)),
-                    shell=isinstance(cmd, str),
-                    creationflags=creationflags)
+                try:
+                    proc = subprocess.Popen(
+                        cmd, cwd=cfg["server_dir"],
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT, bufsize=-1,
+                        env=utf8_java_env(extra_jvm_args=(
+                            optimized_jvm_args(cfg, heap_gb_of(cfg)[1])
+                            if "run.bat" in desc else None)),
+                        shell=isinstance(cmd, str),
+                        creationflags=creationflags)
+                except Exception as e:
+                    msg = f"프로세스 실행 실패: {e}"
+                    self._ui_call(lambda m=msg: self._start_failed(m))
+                    return
+                self._ui_call(lambda p=proc: self._finish_start(p, cfg))
             except Exception as e:
-                from tkinter import messagebox
-                messagebox.showerror("서버 시작 실패", f"프로세스 실행 실패: {e}")
-                self.proc = None
-                return
-            self.started_at = time.time()
-            self.players.clear()
-            self._join_times.clear()
-            self._refresh_chat_player_list()
-            self.tps = None
-            self.tps_alert.reset()
-            self._set_state("starting")
-            # 이전 프로세스의 라이터가 남아 있으면 정리하고, 새 프로세스
-            # 전용 단일 라이터 스레드를 만든다. 명령은 FIFO 순서 그대로
-            # write/flush 된다.
-            old_writer = self.stdin_writer
-            if old_writer is not None:
-                old_writer.close()
-            self.stdin_writer = StdinCommandWriter(
-                self.proc,
-                on_error=lambda e: self.log(f"[명령 실패] {e}", "error"))
-            threading.Thread(target=self._reader, daemon=True).start()
+                self.log(f"[서버 시작 실패] {e}", "error")
+                msg = f"프로세스 실행 실패: {e}"
+                self._ui_call(lambda m=msg: self._start_failed(m))
 
         def _reader(self):
             proc = self.proc
@@ -5349,13 +5628,13 @@ def run_gui():
                 f" · TPS {tps_txt}"
                 + (" · ⚠ TPS 저하" if self.tps_alert.alerting else ""))
             self._refresh_backup_next()
-            # 플레이어 목록
-            current = list(self.player_list.get(0, "end"))
+            # 플레이어 목록(바뀐 경우에만 Listbox를 건드린다)
             names = sorted(self.players)
-            if current != names:
+            if self._monitor_player_shown != names:
                 self.player_list.delete(0, "end")
                 for n in names:
                     self.player_list.insert("end", n)
+                self._monitor_player_shown = list(names)
             # 유저 채팅 탭 오른쪽 접속 중 유저 리스트도 같은 값으로
             self._refresh_chat_player_list()
             # RAM/CPU는 작업 스레드가 수집한 캐시만 읽는다.
