@@ -5,3 +5,4 @@ _pack_download.zip
 build/
 dist/
 *.spec
+logs/

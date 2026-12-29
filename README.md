@@ -3,6 +3,17 @@
 Minecraft 1.21.1 / NeoForge 모드팩 서버를 관리하는 Windows GUI 프로그램입니다.
 [BroRaks/Create](https://github.com/BroRaks/Create) 모드팩과 함께 쓰는 것을 전제로 만들었습니다.
 
+## UI — CS-A · Obsidian Server Hub (v1.0.19)
+
+- 옵시디언(짙은 남색·초록 포인트) 테마로 리디자인했습니다. 왼쪽 사이드바에 7개 메뉴(콘솔·유저 채팅·유저 명령어·접속내역·플레이어 · 모니터링·백업·설정)와
+  개수 배지를 두고, 오른쪽은 옵시디언 히어로 배너·상태 pill·서버 제어 버튼·스탯 카드 5장·콘솔 패널로 구성됩니다.
+- `tkinter + Pillow` 기반입니다. 버튼은 Pillow 로 만든 9-patch 이미지, 아이콘은 Lucide(ISC) SVG를 미리 PNG로 구워 `assets/icons_png/`에 둔 것을 씁니다.
+  `assets/hero_obsidian.png` 는 히어로 배너 원본입니다.
+- PyInstaller 빌드는 워크플로를 바꾸지 않아도 되도록(`--add-data` 없이) 같은 리소스를 `cs_assets.py` 모듈에 zlib+base64 로 내장합니다.
+  개발 실행에서는 `assets/` 폴더를 먼저 읽고, 없으면(번들 exe) `cs_assets.py` 를 읽습니다. 리소스를 바꾼 뒤에는 `python scripts/embed_assets.py` 로 다시 만드세요.
+- Pillow 가 없거나 리소스를 못 읽으면 텍스트/단색 폴백 UI로 동작합니다. 폰트는 Windows 기본 `Malgun Gothic` / `Consolas` 를 씁니다.
+- 기존 v1.0.19 콘솔 성능 최적화(표시 줄 500자 캡·40줄/8,000자 청크·`_poll_queue` 10ms 예산·250줄 분할 트림·비동기 파일/입출력)는 그대로 유지합니다. 콘솔은 계속 `tk.Text` 입니다.
+
 ## 다운로드 / 실행
 
 1. [Releases](../../releases)에서 `CreateServer.zip`을 받습니다.
@@ -94,8 +105,34 @@ Java 21이 필요합니다 (서버 실행용). 프로그램 자체는 별도 설
   - 파일명 패턴만 비슷하거나 의존성 side가 전부 CLIENT인 등 판정이 애매하면
     **비활성화하지 않고** 결과 화면에 목록으로만 알려줍니다.
 
+### 크래시 리포트 바로 보기
+- 콘솔 헤더의 **크래시 리포트** 버튼으로 서버 폴더 `crash-reports/*.txt` 중 가장 최근 리포트를 찾아 팝업으로 보여줍니다.
+- `Exception`·`Error`·`Watchdog`·`Caused by`·`at com. ...`/`KubeJS` 줄을 자동으로 색강조하고, 맨 위에 원인 요약(Description · Caused by)을 띄웁니다.
+- **[원문 복사]**(파일 전체 원문) · **[파일 목록 선택]**(다른 리포트 골라 보기) · **[폴더 열기]** 버튼이 있습니다. 파일 읽기·탐색은 작업 스레드에서 합니다.
+
+### 접속 유저 관리
+- **유저 채팅** 탭 오른쪽과 **플레이어 · 모니터링** 탭의 접속 중 유저 목록에서 우클릭(또는 더블클릭)하면 관리 메뉴가 뜹니다.
+  `OP 부여(/op)` · `OP 해제(/deop)` · `킥(/kick)` · `밴(/ban)` · `관전/서바이벌/크리에이티브 모드 전환(/gamemode ...)` · `닉네임 복사`.
+- 킥·밴은 확인 다이얼로그에서 사유(선택)를 입력한 뒤 실행합니다. 명령은 기존 비동기 stdin 라이터(`_write_stdin`)로 나갑니다.
+
+### 실시간 미니 그래프
+- 상단 스탯 카드(TPS·접속자·서버 RAM)와 **플레이어 · 모니터링** 탭에 최근 15분(5초 간격, 최대 180포인트) 추이를 가벼운 `tk.Canvas` 스파크라인으로 그립니다.
+  TPS는 저하 알림 기준선, 접속자는 최대 인원선, 서버 RAM은 최대 힙의 90% 경고선을 함께 보여줍니다.
+- 표본은 `_monitor_cache` 값을 5초에 한 번만 링버퍼에 쌓고 그때만 캔버스를 다시 그립니다.
+
+### 크래시 자동 복구
+- 설정 탭 **자동 복구 (크래시 자동 재시작)** 토글과 대기 시간(기본 10초)으로 켜고 끕니다(기본 켜짐).
+- 비정상 종료를 감지하면 10초 카운트다운 배너(**[예약 취소]** 가능) 후 자동으로 다시 시작합니다.
+- 10분 안에 3회 연속 크래시하면 무한 루프를 막기 위해 자동 복구를 중단하고 알립니다. 10분 이상 정상 가동하면 연속 횟수가 0으로 초기화됩니다.
+- **[중지]·[강제 종료]·[재시작]** 을 직접 누른 경우에는 자동 복구하지 않습니다. 현재 상태는 **플레이어 · 모니터링** 탭에 옵니다.
+
+### server.properties 핵심 설정 편집
+- 설정 탭 **server.properties 핵심 설정** 카드에서 `motd`·`max-players`·`difficulty`·`gamemode`·`view-distance`·`simulation-distance`·`spawn-protection`·`online-mode`·`pvp`·`white-list`·`allow-flight` 를 읽고 저장합니다.
+- 원본 파일의 다른 줄·주석·순서·줄바꿈(CRLF 포함)을 그대로 두고 바뀐 키의 값만 바꿔 tmp→replace 로 원자적 저장합니다.
+- 서버가 실행 중이면 "재시작 후 적용됩니다" 배너를 띄웁니다. `view-distance`·`simulation-distance`·`max-players` 를 바꾸면 설정 탭 값도 함께 맞춰 다음 시작 때 최적화 적용이 방금 고친 값을 덮지 않습니다.
+
 ### 자가 업데이트
-- 헤더의 **업데이트 확인** 버튼으로 이 레포의 최신 릴리스를 확인합니다.
+- 헤더의 **업데이트 확인** 버튼으로 이 레포의 최신 릴리스를 확인합니다.(CS-A UI에서는 왼쪽 사이드바 아래에 있습니다)
 - 새 버전이 있으면 `CreateServer.zip`(폴더형 배포본)을 내려받아 검증한 뒤,
   프로그램을 종료하고 `CreateServer.exe`와 `_internal` 폴더만 교체해 다시
   실행합니다. `config.json` 등 설정 파일은 건드리지 않습니다.
@@ -107,6 +144,8 @@ Java 21이 필요합니다 (서버 실행용). 프로그램 자체는 별도 설
 ```bash
 pip install -r requirements.txt
 python main.py
+# UI 리소스(assets/)를 바꾼 뒤 내장 사본 갱신
+python scripts/embed_assets.py
 ```
 
 릴리스: `v1.0.4` 같은 태그를 푸시하면 GitHub Actions가
