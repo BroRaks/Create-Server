@@ -19,6 +19,7 @@ CreateServer.zip으로 묶어 릴리스한다. onefile은 실행할 때마다 �
 "Failed to load Python DLL" 오류가 날 수 있어 onedir로 전환했다.
 """
 
+import atexit
 import collections
 import fnmatch
 import json
@@ -932,27 +933,53 @@ class ConsoleLogFile:
 
     서버 콘솔(TPS 조회 응답 포함)과 앱 메시지를 모두 기록해,
     사용자가 파일 하나만 보내면 전체 에러를 볼 수 있게 한다.
+
+    write()는 호출한 스레드(UI/리더/작업)에서 디스크를 건드리지 않고
+    대기 목록에 문자열만 넣는다. 실제 파일 쓰기와 주기 flush는 이 객체
+    전용 데몬 스레드가 맡으므로, 디스크가 느려지거나 막혀도 UI가
+    멈추지 않는다. flush()는 호출 시점까지의 내용이 파일에 반영될 때까지
+    기다리는 동기 경계(복사/저장/종료/테스트용)다.
     """
 
-    def __init__(self, base_dir=None, keep=LOG_KEEP_FILES):
+    def __init__(self, base_dir=None, keep=LOG_KEEP_FILES,
+                 flush_interval=None):
         self.path = None
         self._fh = None
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._pending = collections.deque()
+        self._flush_requested = 0      # flush() 요청 누적 번호
+        self._flushed_upto = 0         # 파일에 반영 완료된 요청 번호
+        self._closed = False
+        self._writer = None
+        self._flush_interval = (LOG_FLUSH_INTERVAL_SEC
+                                if flush_interval is None
+                                else flush_interval)
         try:
             log_dir = os.path.join(base_dir or app_dir(), LOG_DIR_NAME)
             os.makedirs(log_dir, exist_ok=True)
             stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
             self.path = os.path.join(log_dir, f"console-{stamp}.log")
-            # 줄마다(버퍼링=1) flush하지 않고 블록 단위로 버퍼링한다.
-            # 폭주 시 줄마다 write 시스템 콜/flush가 나가던 것을 없앴다.
-            # 로그 파일은 flush()를 주기적으로(_poll_queue)와 복사/저장
-            # 직전에 호출해 늦춤이 없게 한다.
+            # 줄마다 flush하지 않고 블록 단위로 버퍼링한다. 전용 스레드가
+            # 주기적으로 flush하고, 복사/저장/종료 직전에 flush()로 반영한다.
             self._fh = open(self.path, "a", encoding="utf-8",
                             buffering=LOG_FILE_BUFFER_BYTES)
             self._prune(log_dir, keep)
-        except OSError:
+            self._writer = threading.Thread(
+                target=self._writer_loop, name="ConsoleLogFileWriter",
+                daemon=True)
+            self._writer.start()
+        except Exception:
+            if self._fh is not None:
+                try:
+                    self._fh.close()
+                except Exception:
+                    pass
             self.path = None
             self._fh = None
+            self._writer = None
+        # 창을 어떤 경로로 닫아도 마지막 버퍼가 유실되지 않게 한다.
+        atexit.register(self.close)
 
     def _prune(self, log_dir, keep):
         try:
@@ -969,32 +996,194 @@ class ConsoleLogFile:
             pass
 
     def write(self, text):
+        """대기 목록에만 넣는다(디스크 I/O 없음). 어느 스레드에서 불러도 된다."""
         if not self._fh:
             return
         stamp = datetime.now().strftime("%H:%M:%S")
-        with self._lock:
-            try:
-                for line in str(text).splitlines() or [""]:
-                    self._fh.write(f"[{stamp}] {line}\n")
-            except (OSError, ValueError):
-                pass
+        out = "".join(f"[{stamp}] {line}\n"
+                      for line in (str(text).splitlines() or [""]))
+        with self._cond:
+            if self._closed or self._fh is None or self._writer is None:
+                return
+            self._pending.append(out)
+            self._cond.notify()
+
+    def _writer_loop(self):
+        """전용 스레드: 대기 로그를 파일에 쓰고 주기/요청 시 flush한다."""
+        last_flush = time.monotonic()
+        try:
+            while True:
+                with self._cond:
+                    while (not self._pending and not self._closed
+                           and self._flush_requested == self._flushed_upto
+                           and (self._flush_interval is None
+                                or time.monotonic() - last_flush
+                                < self._flush_interval)):
+                        if self._flush_interval is None:
+                            self._cond.wait()
+                        else:
+                            left = self._flush_interval - (
+                                time.monotonic() - last_flush)
+                            self._cond.wait(max(0.01, left))
+                    chunks = list(self._pending)
+                    self._pending.clear()
+                    closing = self._closed
+                    pending_flush = (self._flush_requested
+                                     > self._flushed_upto)
+                    flush_target = self._flush_requested
+                    fh = self._fh
+                if chunks and fh is not None:
+                    try:
+                        for chunk in chunks:
+                            fh.write(chunk)
+                    except (OSError, ValueError):
+                        pass
+                do_flush = (closing or pending_flush
+                            or (self._flush_interval is not None
+                                and time.monotonic() - last_flush
+                                >= self._flush_interval))
+                if fh is not None and do_flush:
+                    try:
+                        fh.flush()
+                    except (OSError, ValueError):
+                        pass
+                if do_flush:
+                    last_flush = time.monotonic()
+                with self._cond:
+                    if flush_target > self._flushed_upto:
+                        self._flushed_upto = flush_target
+                    self._cond.notify_all()
+                    if closing and not self._pending:
+                        return
+        finally:
+            with self._cond:
+                if self._flush_requested > self._flushed_upto:
+                    self._flushed_upto = self._flush_requested
+                self._cond.notify_all()
 
     def flush(self):
-        with self._lock:
-            try:
-                if self._fh:
-                    self._fh.flush()
-            except (OSError, ValueError):
-                pass
+        """대기 중인 로그를 파일에 반영되게 한다(동기).
+
+        UI 주기 타이머(_poll_queue)에서는 부르지 않는다. 로그 복사/저장,
+        창 종료, 테스트처럼 완전한 파일 내용이 꼭 필요할 때만 쓴다.
+        """
+        if not self._fh:
+            return
+        with self._cond:
+            writer = self._writer
+            if writer is None or not writer.is_alive():
+                try:
+                    if self._fh:
+                        self._fh.flush()
+                except (OSError, ValueError):
+                    pass
+                return
+            self._flush_requested += 1
+            target = self._flush_requested
+            self._cond.notify_all()
+            while (self._flushed_upto < target and writer.is_alive()
+                   and not self._closed):
+                self._cond.wait(0.05)
 
     def close(self):
-        with self._lock:
+        """대기 중인 로그까지 모두 쓰고 flush한 뒤 파일을 닫는다."""
+        writer = self._writer
+        with self._cond:
+            if self._closed and self._fh is None:
+                return
+            self._closed = True
+            self._cond.notify_all()
+        if writer is not None and writer is not threading.current_thread():
+            writer.join(timeout=5.0)
+            if writer.is_alive():
+                # 디스크가 막혀 writer가 못 끝난 예외 상황: 더 기다리지 않는다.
+                return
+        with self._cond:
+            fh = self._fh
+            if fh is None:
+                return
             try:
-                if self._fh:
-                    self._fh.close()
+                for chunk in list(self._pending):
+                    fh.write(chunk)
+                self._pending.clear()
+                fh.flush()
+            except (OSError, ValueError):
+                pass
+            try:
+                fh.close()
             except Exception:
                 pass
             self._fh = None
+
+
+class StdinCommandWriter:
+    """서버 stdin으로 명령을 보내는 단일 백그라운드 라이터.
+
+    submit()은 큐에 넣기만 하므로, 서버가 아직 stdin을 읽지 않아 파이프가
+    가득 차거나 자바가 멈춰 있어도 UI 스레드가 블록되지 않는다. 명령은
+    하나의 스레드가 FIFO 순서대로 write/flush한다. 쓰기 예외가 나면
+    스레드를 끝내고 이후 submit()은 False를 돌려준다.
+    """
+
+    def __init__(self, proc, on_error=None):
+        self._proc = proc
+        self._on_error = on_error
+        self._queue = queue.Queue()
+        self._lock = threading.Lock()
+        self._closed = False
+        self._dead = False
+        self._thread = threading.Thread(
+            target=self._run, name="StdinCommandWriter", daemon=True)
+        self._thread.start()
+
+    @property
+    def alive(self):
+        with self._lock:
+            return not self._closed and not self._dead
+
+    def submit(self, cmd):
+        """명령을 순서대로 대기시킨다. 받을 수 없으면 False."""
+        with self._lock:
+            if self._closed or self._dead:
+                return False
+            try:
+                self._queue.put_nowait(cmd)
+            except Exception:
+                return False
+            return True
+
+    def close(self):
+        """새 명령을 막고, 이미 큐에 있는 명령까지 처리한 뒤 스레드를 끝낸다."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        try:
+            self._queue.put_nowait(None)
+        except Exception:
+            pass
+
+    def _run(self):
+        while True:
+            cmd = self._queue.get()
+            if cmd is None:
+                return
+            try:
+                stdin = self._proc.stdin
+                if stdin is None:
+                    raise BrokenPipeError("stdin 없음")
+                stdin.write((cmd + "\n").encode("utf-8"))
+                stdin.flush()
+            except Exception as e:
+                with self._lock:
+                    self._dead = True
+                    notify = (not self._closed and self._on_error is not None)
+                if notify:
+                    try:
+                        self._on_error(e)
+                    except Exception:
+                        pass
+                return
 
 
 # ----------------------------------------------------------------------
@@ -1296,9 +1485,12 @@ LOG_VIEW_TEXT_MAX_LINES = 5000
 # 플러시 1회 최대 항목 수.
 LOG_VIEW_PENDING_MAX = LOG_VIEW_ENTRY_CAP * 3
 LOG_VIEW_FLUSH_MAX = 300
-# ConsoleLogFile 블록 버퍼 크기(바이트). 줄마다 flush하던 것을 주기적으로
-# flush하도록 바꿔 파일 I/O 시스템 콜을 줄인다.
+# ConsoleLogFile 블록 버퍼 크기(바이트). 줄마다 flush하던 것을 전용
+# 백그라운드 스레드가 주기적으로 flush하도록 바꿔 파일 I/O 시스템 콜을
+# 줄이고 UI 스레드를 막지 않는다.
 LOG_FILE_BUFFER_BYTES = 64 * 1024
+# ConsoleLogFile 전용 스레드가 주기적으로 flush하는 간격(초).
+LOG_FLUSH_INTERVAL_SEC = 0.5
 
 
 class RingBuffer:
@@ -3032,7 +3224,7 @@ def run_gui():
             self._console_dropped_seen = 0
             self.ui_queue = queue.Queue()   # 작업 스레드 -> UI 스레드 호출
             self._monitor_cache = {}
-            self._stdin_queue = None
+            self.stdin_writer = None
             self._last_progress_at = 0.0
             self.cmd_history = []
             self.cmd_hist_idx = None
@@ -3063,6 +3255,11 @@ def run_gui():
             self.crash_restart_history = []   # 크래시 자동 재시작 시각들
             self.log_file = ConsoleLogFile()
             self._build_ui()
+            try:
+                self.root.protocol("WM_DELETE_WINDOW",
+                                   self._on_window_close)
+            except Exception:
+                pass
             threading.Thread(target=self._monitor_worker,
                              daemon=True).start()
             self.root.after(100, self._poll_queue)
@@ -3104,6 +3301,9 @@ def run_gui():
                             foreground="#eafff3")
             style.configure("Danger.TButton", background="#5c2b2b",
                             foreground="#ffecec")
+            # 보조(작은) 버튼: 모드팩 동기화 아래 [지우기] 등
+            style.configure("Small.TButton", padding=(6, 1),
+                            font=("Malgun Gothic", 8))
             style.configure("TNotebook", background=BG, borderwidth=0)
             style.configure("TNotebook.Tab", background=PANEL,
                             foreground=DIM, padding=(14, 6))
@@ -3151,9 +3351,17 @@ def run_gui():
                                        command=self.on_kill,
                                        state="disabled")
             self.kill_btn.pack(side="left", padx=6)
-            self.sync_btn = ttk.Button(btns, text="모드팩 동기화",
+            # 모드팩 동기화 버튼과 그 바로 아래에 작은 [지우기] 버튼을
+            # 세로로 묶어 오른쪽 끝에 붙인다(콘솔 툴바에서 이동).
+            sync_col = ttk.Frame(btns)
+            sync_col.pack(side="right", padx=6)
+            self.sync_btn = ttk.Button(sync_col, text="모드팩 동기화",
                                        command=self.on_sync)
-            self.sync_btn.pack(side="right", padx=6)
+            self.sync_btn.pack(side="top", fill="x")
+            self.clear_console_btn = ttk.Button(
+                sync_col, text="지우기", style="Small.TButton",
+                command=self.on_clear_console)
+            self.clear_console_btn.pack(side="top", anchor="e", pady=(2, 0))
             self.kubejs_btn = ttk.Button(btns, text="KubeJS만 동기화",
                                          command=self.on_sync_kubejs)
             self.kubejs_btn.pack(side="right", padx=6)
@@ -3239,8 +3447,6 @@ def run_gui():
                        command=self.on_save_log).pack(side="right", padx=3)
             ttk.Button(quick, text="로그 복사",
                        command=self.on_copy_log).pack(side="right", padx=3)
-            ttk.Button(quick, text="지우기",
-                       command=self.on_clear_console).pack(side="right", padx=3)
 
         def _build_log_view_tab(self, nb, kind, title, empty_text):
             """콘솔에서 한 종류(유저 채팅/유저 명령어)만 모아 보는 탭."""
@@ -3925,8 +4131,8 @@ def run_gui():
                 self._flush_log_entries()
                 # 콘솔 로그는 배치로만 삽입해 로그 폭주에도 UI가 반응하게
                 self._append_console_batch(self._drain_console_lines())
-                # ConsoleLogFile은 블록 버퍼링이라 주기적으로 flush한다
-                self.log_file.flush()
+                # ConsoleLogFile flush는 전용 백그라운드 스레드가 맡는다.
+                # UI 스레드에서는 디스크 flush를 기다리지 않는다.
             except Exception:
                 pass
             backlog = (not self.log_queue.empty()
@@ -3968,7 +4174,12 @@ def run_gui():
                 return
             self.root.clipboard_clear()
             self.root.clipboard_append(text)
-            self.root.update()  # 클립보드 반영 확정
+            # update()는 대기 중인 모든 이벤트(재진입)를 처리하므로,
+            # 클립보드 반영에 필요한 유휴 작업만 처리한다.
+            try:
+                self.root.update_idletasks()
+            except Exception:
+                pass
             self.log(f"[로그] 전체 로그 {len(text.splitlines())}줄을 "
                      "클립보드에 복사했습니다.", "system")
 
@@ -4076,27 +4287,19 @@ def run_gui():
             self.admin_chat_entry.focus_set()
 
         def _write_stdin(self, cmd):
-            """서버 stdin 쓰기는 전용 스레드가 한다.
+            """서버 stdin 쓰기는 전용 스레드(StdinCommandWriter)가 한다.
 
             서버가 시작 중이라 stdin을 안 읽으면 파이프가 차서
-            UI 스레드의 write/flush가 블록될 수 있다.
+            UI 스레드의 write/flush가 블록될 수 있다. 여기서는 큐에
+            넣기만 하고 바로 돌아간다.
             """
-            if self._stdin_queue is not None:
-                self._stdin_queue.put(cmd)
-                return True
-            return False
-
-        def _stdin_writer(self, proc, q):
-            while True:
-                cmd = q.get()
-                if cmd is None:
-                    return
-                try:
-                    proc.stdin.write((cmd + "\n").encode("utf-8"))
-                    proc.stdin.flush()
-                except Exception as e:
-                    self.log(f"[명령 실패] {e}", "error")
-                    return
+            writer = self.stdin_writer
+            if writer is None:
+                return False
+            try:
+                return writer.submit(cmd)
+            except Exception:
+                return False
 
         def send_command(self, cmd):
             if not self.proc or self.proc.poll() is not None:
@@ -4310,10 +4513,15 @@ def run_gui():
             self.tps = None
             self.tps_alert.reset()
             self._set_state("starting")
-            self._stdin_queue = queue.Queue()
-            threading.Thread(target=self._stdin_writer,
-                             args=(self.proc, self._stdin_queue),
-                             daemon=True).start()
+            # 이전 프로세스의 라이터가 남아 있으면 정리하고, 새 프로세스
+            # 전용 단일 라이터 스레드를 만든다. 명령은 FIFO 순서 그대로
+            # write/flush 된다.
+            old_writer = self.stdin_writer
+            if old_writer is not None:
+                old_writer.close()
+            self.stdin_writer = StdinCommandWriter(
+                self.proc,
+                on_error=lambda e: self.log(f"[명령 실패] {e}", "error"))
             threading.Thread(target=self._reader, daemon=True).start()
 
         def _reader(self):
@@ -4432,6 +4640,10 @@ def run_gui():
                 self._queue_log_entry(entry)
 
         def _on_process_exit(self, code):
+            writer = self.stdin_writer
+            self.stdin_writer = None
+            if writer is not None:
+                writer.close()
             was_stopping = (self.state == "stopping"
                             or self._intentional_stop)
             self._intentional_stop = False
@@ -4473,6 +4685,27 @@ def run_gui():
                          "합니다. (취소하려면 [서버 시작]을 누르세요)", "warn")
                 self.pending_restart_at = time.time() + delay
                 self.restart_reason = "크래시 자동 재시작"
+
+        def shutdown(self):
+            """창 종료 시 남은 콘솔 로그를 파일에 flush하고 닫는다."""
+            try:
+                self.log_file.close()
+            except Exception:
+                pass
+            writer = self.stdin_writer
+            self.stdin_writer = None
+            if writer is not None:
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+
+        def _on_window_close(self):
+            self.shutdown()
+            try:
+                self.root.destroy()
+            except Exception:
+                pass
 
         def on_stop(self):
             self.pending_restart_at = None
@@ -5157,8 +5390,12 @@ def run_gui():
 
     cleanup_update_backup()
     root = tk.Tk()
-    App(root)
-    root.mainloop()
+    app = App(root)
+    try:
+        root.mainloop()
+    finally:
+        # 창을 닫을 때 마지막 버퍼까지 flush하고 파일 핸들을 닫는다.
+        app.shutdown()
 
 
 if __name__ == "__main__":
